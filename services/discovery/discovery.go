@@ -183,10 +183,14 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	var ops []store.Op
 	var insertVols []insertConflict
 	var newMembers []model.Volume
+	var firstRegionErr error
 	seen := 0
 	for _, res := range results {
 		if res.err != nil {
 			log.Warn("region scan failed", "region", res.region, "err", res.err)
+			if firstRegionErr == nil {
+				firstRegionErr = res.err
+			}
 			continue
 		}
 		for _, v := range res.volumes {
@@ -234,7 +238,12 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 		return err
 	}
 	log.Info("discovery done", "volumes", seen, "deleted", deleted, "totals", updated, "took", rt.Now(ctx).Sub(start))
-	return nil
+	// FIX (return temporary regional cloud errors after preserving completed
+	// regions): Unauthorized regions return err=nil (not swept, not retried),
+	// job timeouts propagate immediately from g.Wait, and temporary cloud errors
+	// flush all completed regions' work first and then return an error so the
+	// account job is retried rather than deleted from the queue.
+	return firstRegionErr
 }
 
 type insertConflict struct {
