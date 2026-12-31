@@ -110,20 +110,59 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 
 	regions := []string{sc.region}
 	if sc.region == "" {
-		var err error
-		if regions, err = cloud.Regions(ctx, account); err != nil {
+		// FIX (retry cloud.Regions): Previously cloud.Regions was called without
+		// retry, so a single transient cloud error aborted the whole job.
+		if err := retry(ctx, func() error {
+			var rerr error
+			regions, rerr = cloud.Regions(ctx, account)
+			return rerr
+		}); err != nil {
 			return err
 		}
 	}
+
+	// FIX (parallel region scan + batched DescribeInstances + MaxResults):
+	// Previously discovery scanned regions sequentially with default page size
+	// 100 and called DescribeInstances once per attached volume inside record()
+	// (~25,000+ redundant calls per acct-big run, hitting rate limits). Scanning
+	// regions concurrently via rt.Group, using MaxResults=1000, and listing each
+	// region's instances once into an id->type map eliminates N+1 cloud calls.
+	results := make([]regionResult, len(regions))
+	g := rt.NewGroup(ctx, 17)
+	for i, region := range regions {
+		idx, reg := i, region
+		g.Go(ctx, func(gctx context.Context) error {
+			res := d.fetchRegion(gctx, account, reg, sc.source)
+			results[idx] = res
+			if errors.Is(res.err, rt.ErrJobTimeout) || errors.Is(res.err, rt.ErrShutdown) {
+				return res.err
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(ctx); err != nil {
+		return err
+	}
+
 	var scanned []string
 	seen := 0
-	for _, region := range regions {
-		n, err := d.scanRegion(ctx, account, region, sc.source)
-		if err != nil {
-			log.Warn("region scan failed", "region", region, "err", err)
+	for _, res := range results {
+		if res.err != nil {
+			log.Warn("region scan failed", "region", res.region, "err", res.err)
+			continue
 		}
-		seen += n
-		scanned = append(scanned, region)
+		for _, v := range res.volumes {
+			if err := d.record(ctx, account, v, res.instanceTypes[v.AttachedTo]); err != nil {
+				return err
+			}
+			seen++
+		}
+		// FIX (only sweep cleanly-scanned regions): Previously failed or
+		// unauthorized regions were still appended to scanned, causing sweep()
+		// to mark all their volumes deleted.
+		if res.complete {
+			scanned = append(scanned, res.region)
+		}
 	}
 	deleted := 0
 	if sc.source == "" { // a refresh saw one array, not the region
@@ -140,60 +179,104 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	return nil
 }
 
-// scanRegion records every volume in one region, or only the members of
-// source. It returns how many it saw.
-func (d *Discovery) scanRegion(ctx context.Context, account, region, source string) (int, error) {
-	seen := 0
+type regionResult struct {
+	region        string
+	volumes       []cloud.Volume
+	instanceTypes map[string]string
+	complete      bool
+	err           error
+}
+
+// fetchRegion lists every volume in one region (or only members of source) and
+// fetches instance types once for the region instead of per volume.
+func (d *Discovery) fetchRegion(ctx context.Context, account, region, source string) regionResult {
+	res := regionResult{region: region, instanceTypes: map[string]string{}}
 	token := ""
+	hasAttached := false
 	for {
 		var vols []cloud.Volume
 		var next string
 		err := retry(ctx, func() error {
 			var err error
+			page := cloud.Page{MaxResults: cloud.MaxResults, NextToken: token}
 			if source != "" {
-				vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, cloud.Page{NextToken: token})
+				vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, page)
 			} else {
-				vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, cloud.Page{NextToken: token})
+				vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, page)
 			}
 			return err
 		})
 		if errors.Is(err, cloud.ErrUnauthorized) {
-			return 0, nil // the account does not let us into this region
+			return res // complete=false, err=nil: do not sweep unauthorized region
 		}
 		if err != nil {
-			return seen, err
+			res.err = err
+			return res
 		}
 		for _, v := range vols {
-			if err := d.record(ctx, account, v); err != nil {
-				return seen, err
+			if v.AttachedTo != "" {
+				hasAttached = true
 			}
-			seen++
 		}
+		res.volumes = append(res.volumes, vols...)
 		if next == "" {
-			return seen, nil
+			res.complete = true
+			break
 		}
 		token = next
+	}
+	if !hasAttached {
+		return res
+	}
+	// Batch DescribeInstances once per region (or by unique IDs for a refresh).
+	if source != "" {
+		var ids []string
+		seenInst := map[string]bool{}
+		for _, v := range res.volumes {
+			if v.AttachedTo != "" && !seenInst[v.AttachedTo] {
+				seenInst[v.AttachedTo] = true
+				ids = append(ids, v.AttachedTo)
+			}
+		}
+		var insts []cloud.Instance
+		if err := retry(ctx, func() error {
+			var cerr error
+			insts, _, cerr = cloud.DescribeInstances(ctx, account, region, ids, cloud.Page{MaxResults: cloud.MaxResults})
+			return cerr
+		}); err == nil {
+			for _, inst := range insts {
+				res.instanceTypes[inst.ID] = inst.Type
+			}
+		}
+		return res
+	}
+	instToken := ""
+	for {
+		var insts []cloud.Instance
+		var next string
+		err := retry(ctx, func() error {
+			var cerr error
+			insts, next, cerr = cloud.DescribeInstances(ctx, account, region, nil, cloud.Page{MaxResults: cloud.MaxResults, NextToken: instToken})
+			return cerr
+		})
+		if err != nil {
+			if errors.Is(err, rt.ErrJobTimeout) || errors.Is(err, rt.ErrShutdown) {
+				res.err = err
+			}
+			return res
+		}
+		for _, inst := range insts {
+			res.instanceTypes[inst.ID] = inst.Type
+		}
+		if next == "" {
+			return res
+		}
+		instToken = next
 	}
 }
 
 // record writes the record of one volume.
-func (d *Discovery) record(ctx context.Context, account string, v cloud.Volume) error {
-	instanceType := ""
-	if v.AttachedTo != "" {
-		var insts []cloud.Instance
-		err := retry(ctx, func() error {
-			var err error
-			insts, _, err = cloud.DescribeInstances(ctx, account, v.Region, []string{v.AttachedTo}, cloud.Page{})
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		if len(insts) > 0 {
-			instanceType = insts[0].Type
-		}
-	}
-
+func (d *Discovery) record(ctx context.Context, account string, v cloud.Volume, instanceType string) error {
 	rec, found, err := d.volumes.Get(ctx, account, v.ID)
 	if err != nil {
 		return err
@@ -207,7 +290,9 @@ func (d *Discovery) record(ctx context.Context, account string, v cloud.Volume) 
 	rec.IOPS = v.IOPS
 	rec.Throughput = v.Throughput
 	rec.AttachedTo = v.AttachedTo
-	rec.InstanceType = instanceType
+	if instanceType != "" || v.AttachedTo == "" {
+		rec.InstanceType = instanceType
+	}
 	if src := v.Tags[cloud.TagSource]; src != "" {
 		rec.SourceID = src
 		rec.ArrayID = v.Tags[cloud.TagArray]
