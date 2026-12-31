@@ -66,8 +66,14 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	if rep.At.Before(vol.ActionAt) {
-		log.Info("report older than the volume's action; dropping")
+	// FIX (verify report belongs to the volume's current migrating action):
+	// Previously handle() only compared rep.At (agent clock) against
+	// vol.ActionAt (dispatcher clock), which dropped valid reports under
+	// clock.skew and never checked rep.ActionID == vol.ActionID—allowing stale
+	// or duplicate reports from another action to regress status, create stray
+	// member stubs, or retire the current array's members.
+	if vol.Status != model.StatusMigrating || vol.ActionID != rep.ActionID {
+		log.Info("report does not match current migrating action; dropping", "status", vol.Status, "current_action", vol.ActionID)
 		return nil
 	}
 	// Record the members as soon as the agent reports them, once.
@@ -92,9 +98,6 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		set["size_gib"] = rep.SizeGiB
 		set["iops"] = rep.IOPS
 		set["throughput"] = rep.Throughput
-		if err := w.retire(ctx, vol); err != nil {
-			return err
-		}
 	case model.ReportFailed, model.ReportRejected, model.ReportPending:
 		// The volume goes back to what it was; the optimizer asks again.
 		log.Info("action did not run", "reason", rep.Reason)
@@ -110,19 +113,27 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Warn("unknown report state; dropping")
 		return nil
 	}
-	// FIX (field-level conditional Update instead of full-document Put):
-	// Previously Put replaced the whole document, wiping concurrent utilization
-	// collector fields (used_gib, last_utilization_at) and concurrent discovery
-	// updates. Guarding by action_id prevents overwriting a newer action.
-	var cond []store.Cond
-	if vol.ActionID != "" {
-		cond = []store.Cond{store.Eq("action_id", vol.ActionID)}
-	}
-	if _, err := w.volumes.Update(ctx, rep.Account, rep.VolumeID, store.Update{Set: set, If: cond}); err != nil {
+	// FIX (field-level conditional Update guarded by status + rep.ActionID):
+	// Previously Put replaced the whole document (wiping collector fields) and
+	// retire() ran before the write was confirmed. Guarding with both
+	// Eq("status", StatusMigrating) and Eq("action_id", rep.ActionID) ensures
+	// only the active action's transition applies, and retire()/refresh only
+	// run after the conditional Update matches.
+	res, err := w.volumes.Update(ctx, rep.Account, rep.VolumeID, store.Update{
+		Set: set,
+		If: []store.Cond{
+			store.Eq("status", model.StatusMigrating),
+			store.Eq("action_id", rep.ActionID),
+		},
+	})
+	if err != nil {
 		return err
 	}
-	if rep.State != model.ReportSucceeded {
+	if !res.Matched || rep.State != model.ReportSucceeded {
 		return nil
+	}
+	if err := w.retire(ctx, vol); err != nil {
+		return err
 	}
 	body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
 	return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
