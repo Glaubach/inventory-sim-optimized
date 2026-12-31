@@ -62,11 +62,16 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		}
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
 	case "disconnect":
-		// FIX (guard disconnect Delete by connection_id): connection-events is
-		// unordered, so an old disconnect must not delete a newer reconnect's
-		// connection record.
-		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID)); err != nil {
+		// FIX (guard disconnect Delete by connection_id and skip flip if stale):
+		// connection-events is unordered, so an old disconnect must neither
+		// delete a newer reconnect's connection record nor flip the instance's
+		// volumes back to unmonitored when the agent is already reconnected.
+		deleted, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID))
+		if err != nil {
 			return err
+		}
+		if !deleted {
+			return nil
 		}
 		// Agents reconnect within seconds, and events are not ordered: a
 		// volume its agent reported on in the last two minutes keeps its
