@@ -78,35 +78,47 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 			return err
 		}
 	}
+	set := store.Fields{}
 	switch rep.State {
 	case model.ReportRunning:
-		vol.Status = model.StatusMigrating
-		vol.Progress = rep.Progress
+		set["status"] = model.StatusMigrating
+		set["progress"] = rep.Progress
 	case model.ReportSucceeded:
-		vol.Status = model.StatusManaged
-		vol.Progress = 100
 		vol.ArrayID = rep.ActionID
-		vol.Members = len(rep.Members)
-		vol.SizeGiB, vol.IOPS, vol.Throughput = rep.SizeGiB, rep.IOPS, rep.Throughput
+		set["status"] = model.StatusManaged
+		set["progress"] = 100
+		set["array_id"] = rep.ActionID
+		set["members"] = len(rep.Members)
+		set["size_gib"] = rep.SizeGiB
+		set["iops"] = rep.IOPS
+		set["throughput"] = rep.Throughput
 		if err := w.retire(ctx, vol); err != nil {
 			return err
 		}
 	case model.ReportFailed, model.ReportRejected, model.ReportPending:
 		// The volume goes back to what it was; the optimizer asks again.
 		log.Info("action did not run", "reason", rep.Reason)
-		vol.Progress = 0
+		set["progress"] = 0
 		if vol.ArrayID != "" {
-			vol.Status = model.StatusManaged
-			vol.ActionID = vol.ArrayID
+			set["status"] = model.StatusManaged
+			set["action_id"] = vol.ArrayID
 		} else {
-			vol.Status = model.StatusMonitored
-			vol.ActionID = ""
+			set["status"] = model.StatusMonitored
+			set["action_id"] = ""
 		}
 	default:
 		log.Warn("unknown report state; dropping")
 		return nil
 	}
-	if _, err := w.volumes.Put(ctx, vol); err != nil {
+	// FIX (field-level conditional Update instead of full-document Put):
+	// Previously Put replaced the whole document, wiping concurrent utilization
+	// collector fields (used_gib, last_utilization_at) and concurrent discovery
+	// updates. Guarding by action_id prevents overwriting a newer action.
+	var cond []store.Cond
+	if vol.ActionID != "" {
+		cond = []store.Cond{store.Eq("action_id", vol.ActionID)}
+	}
+	if _, err := w.volumes.Update(ctx, rep.Account, rep.VolumeID, store.Update{Set: set, If: cond}); err != nil {
 		return err
 	}
 	if rep.State != model.ReportSucceeded {
@@ -118,18 +130,14 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 
 // retire marks deleted the members of the arrays vol's new array replaced.
 func (w *StatusWriter) retire(ctx context.Context, vol model.Volume) error {
-	members, _, err := w.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", vol.Account), store.Eq("source_id", vol.ID)}, Limit: 1000})
-	if err != nil {
-		return err
-	}
-	for _, m := range members {
-		if m.Status != model.StatusMember || m.ArrayID == vol.ArrayID {
-			continue
-		}
-		m.Status = model.StatusDeleted
-		if _, err := w.volumes.Put(ctx, m); err != nil {
-			return err
-		}
-	}
-	return nil
+	// FIX (atomic field-level UpdateMany instead of Find + per-member Put):
+	// Previously retire() replaced each old member via whole-document Put
+	// (clobbering concurrent fields) and missed >1000 historical members.
+	_, err := w.volumes.UpdateMany(ctx, []store.Cond{
+		store.Eq("account", vol.Account),
+		store.Eq("source_id", vol.ID),
+		store.Eq("status", model.StatusMember),
+		store.Ne("array_id", vol.ArrayID),
+	}, store.Fields{"status": model.StatusDeleted})
+	return err
 }

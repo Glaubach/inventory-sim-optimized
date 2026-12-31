@@ -62,7 +62,10 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		}
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
 	case "disconnect":
-		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance); err != nil {
+		// FIX (guard disconnect Delete by connection_id): connection-events is
+		// unordered, so an old disconnect must not delete a newer reconnect's
+		// connection record.
+		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance, store.Eq("connection_id", ev.ConnectionID)); err != nil {
 			return err
 		}
 		// Agents reconnect within seconds, and events are not ordered: a
@@ -78,7 +81,12 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 func (c *Connections) flip(ctx context.Context, account, instance string, from, to model.Status, since ...time.Time) error {
 	after := ""
 	for {
-		vols, next, err := c.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance)}, Limit: 1000, After: after})
+		vols, next, err := c.volumes.Find(ctx, store.Query{
+			Where:  []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance)},
+			Fields: []string{"id", "status", "last_utilization_at"},
+			Limit:  1000,
+			After:  after,
+		})
 		if err != nil {
 			return err
 		}
@@ -86,8 +94,14 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 			if v.Status != from || (len(since) > 0 && v.LastUtilizationAt.After(since[0])) {
 				continue
 			}
-			v.Status = to
-			if _, err := c.volumes.Put(ctx, v); err != nil {
+			// FIX (field-level conditional Update instead of full-document Put):
+			// Previously Put replaced the whole document, wiping concurrent
+			// utilization collector writes (used_gib, last_utilization_at) and
+			// clobbering concurrent status transitions from discovery/dispatcher.
+			if _, err := c.volumes.Update(ctx, account, v.ID, store.Update{
+				Set: store.Fields{"status": to},
+				If:  []store.Cond{store.Eq("status", from)},
+			}); err != nil {
 				return err
 			}
 		}

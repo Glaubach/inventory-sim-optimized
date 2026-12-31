@@ -109,12 +109,26 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	}
 
 	prevStatus, prevAction := vol.Status, vol.ActionID
-	vol.Status = model.StatusMigrating
-	vol.Progress = 0
-	vol.ActionID = req.ActionID
-	vol.ActionAt = rt.Now(ctx)
-	if vol, err = d.volumes.Put(ctx, vol); err != nil {
+	// FIX (field-level conditional Update instead of full-document Put):
+	// Previously Put replaced the whole document (wiping concurrent utilization
+	// collector fields) and was unguarded (allowing duplicate dispatches on the
+	// same volume). Guarding with Eq("status", want) makes claiming the volume
+	// atomic and leaves unrelated fields untouched.
+	res, err := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{
+			"status":    model.StatusMigrating,
+			"progress":  0,
+			"action_id": req.ActionID,
+			"action_at": rt.Now(ctx),
+		},
+		If: []store.Cond{store.Eq("status", want)},
+	})
+	if err != nil {
 		return err
+	}
+	if !res.Matched {
+		log.Info("volume status changed concurrently; dropping")
+		return nil
 	}
 
 	body, _ := json.Marshal(model.Command{ActionID: req.ActionID, Kind: req.Kind, VolumeID: req.VolumeID,
@@ -124,10 +138,14 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		log.Info("dispatched")
 		return nil
 	}
-	// The agent did not take it: undo the mark so the volume can be picked again.
-	vol.Status = prevStatus
-	vol.ActionID = prevAction
-	if _, uerr := d.volumes.Put(ctx, vol); uerr != nil {
+	// FIX (conditional field-level undo Update): Previously unconditional Put
+	// wiped collector fields and could overwrite statuswriter progress if the
+	// agent received the command before Post timed out. Only undo while our
+	// action is still migrating.
+	if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
+		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
+	}); uerr != nil {
 		return uerr
 	}
 	if errors.Is(err, agentapi.ErrGone) {
