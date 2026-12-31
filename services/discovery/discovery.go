@@ -14,6 +14,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"inventory/infra/cloud"
@@ -23,10 +25,17 @@ import (
 	"inventory/model"
 )
 
+type volumeCache struct {
+	vols         map[string]model.Volume
+	maxUpdatedAt time.Time
+}
+
 // Discovery is one replica.
 type Discovery struct {
 	volumes     *store.Collection[model.Volume]
 	connections *store.Collection[model.Connection]
+	// cache is per-replica and accessed only by the sequential discovery-jobs loop.
+	cache map[string]*volumeCache
 }
 
 // New returns a replica.
@@ -121,18 +130,33 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 		}
 	}
 
-	// FIX (parallel region scan + batched DescribeInstances + MaxResults):
-	// Previously discovery scanned regions sequentially with default page size
-	// 100 and called DescribeInstances once per attached volume inside record()
-	// (~25,000+ redundant calls per acct-big run, hitting rate limits). Scanning
-	// regions concurrently via rt.Group, using MaxResults=1000, and listing each
-	// region's instances once into an id->type map eliminates N+1 cloud calls.
+	// FIX (targeted refresh + prefetch volumes & connections + Bulk writes):
+	// Previously record() called volumes.Get, connections.Get, and volumes.Put
+	// once per volume (~60k store calls per acct-big run), and refreshes scanned
+	// the entire region via DescribeVolumesByTags. We prefetch existing volumes
+	// (with projection and per-replica (account, updated_at) incremental sync)
+	// and connected instance IDs in pages of 1,000, target refreshes by known
+	// member IDs, skip unchanged records, and batch writes with store.Bulk.
+	var refreshIDs []string
+	var existingList []model.Volume
+	var existingByID map[string]model.Volume
+	var err error
+	if sc.source != "" {
+		existingList, existingByID, err = d.loadSourceMembers(ctx, account, sc.source)
+		if err != nil {
+			return err
+		}
+		for _, m := range existingList {
+			refreshIDs = append(refreshIDs, m.ID)
+		}
+	}
+
 	results := make([]regionResult, len(regions))
 	g := rt.NewGroup(ctx, 17)
 	for i, region := range regions {
 		idx, reg := i, region
 		g.Go(ctx, func(gctx context.Context) error {
-			res := d.fetchRegion(gctx, account, reg, sc.source)
+			res := d.fetchRegion(gctx, account, reg, sc.source, refreshIDs)
 			results[idx] = res
 			if errors.Is(res.err, rt.ErrJobTimeout) || errors.Is(res.err, rt.ErrShutdown) {
 				return res.err
@@ -144,7 +168,20 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 		return err
 	}
 
+	var connectedInsts map[string]bool
+	if sc.source == "" {
+		if existingList, existingByID, err = d.loadAccountVolumes(ctx, account); err != nil {
+			return err
+		}
+		if connectedInsts, err = d.loadAccountConnections(ctx, account); err != nil {
+			return err
+		}
+	}
+
 	var scanned []string
+	seenIDs := map[string]bool{}
+	var ops []store.Op
+	var insertVols []insertConflict
 	seen := 0
 	for _, res := range results {
 		if res.err != nil {
@@ -152,10 +189,23 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 			continue
 		}
 		for _, v := range res.volumes {
-			if err := d.record(ctx, account, v, res.instanceTypes[v.AttachedTo]); err != nil {
-				return err
-			}
+			seenIDs[v.ID] = true
 			seen++
+			instType := res.instanceTypes[v.AttachedTo]
+			connected := v.AttachedTo != "" && connectedInsts[v.AttachedTo]
+			rec, found := existingByID[v.ID]
+			if !found {
+				newRec := newVolumeRecord(account, v, instType, connected)
+				ops = append(ops, store.PutOp(newRec, store.Missing("rev")))
+				insertVols = append(insertVols, insertConflict{idx: len(ops) - 1, vol: v, instType: instType, connected: connected})
+				continue
+			}
+			if diff := diffVolume(rec, v, instType, connected); diff != nil {
+				ops = append(ops, store.UpdateOp(account, v.ID, store.Update{
+					Set: diff,
+					If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
+				}))
+			}
 		}
 		// FIX (only sweep cleanly-scanned regions): Previously failed or
 		// unauthorized regions were still appended to scanned, causing sweep()
@@ -164,10 +214,12 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 			scanned = append(scanned, res.region)
 		}
 	}
+	if err := d.flushOps(ctx, account, ops, insertVols); err != nil {
+		return err
+	}
 	deleted := 0
 	if sc.source == "" { // a refresh saw one array, not the region
-		var err error
-		if deleted, err = d.sweep(ctx, account, scanned, start); err != nil {
+		if deleted, err = d.sweep(ctx, account, scanned, seenIDs); err != nil {
 			return err
 		}
 	}
@@ -177,6 +229,13 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	}
 	log.Info("discovery done", "volumes", seen, "deleted", deleted, "totals", updated, "took", rt.Now(ctx).Sub(start))
 	return nil
+}
+
+type insertConflict struct {
+	idx       int
+	vol       cloud.Volume
+	instType  string
+	connected bool
 }
 
 type regionResult struct {
@@ -189,7 +248,7 @@ type regionResult struct {
 
 // fetchRegion lists every volume in one region (or only members of source) and
 // fetches instance types once for the region instead of per volume.
-func (d *Discovery) fetchRegion(ctx context.Context, account, region, source string) regionResult {
+func (d *Discovery) fetchRegion(ctx context.Context, account, region, source string, memberIDs []string) regionResult {
 	res := regionResult{region: region, instanceTypes: map[string]string{}}
 	token := ""
 	hasAttached := false
@@ -199,9 +258,12 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 		err := retry(ctx, func() error {
 			var err error
 			page := cloud.Page{MaxResults: cloud.MaxResults, NextToken: token}
-			if source != "" {
+			switch {
+			case source != "" && len(memberIDs) > 0:
+				vols, next, err = cloud.DescribeVolumes(ctx, account, region, memberIDs, page)
+			case source != "":
 				vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, page)
-			} else {
+			default:
 				vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, page)
 			}
 			return err
@@ -275,60 +337,285 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 	}
 }
 
-// record writes the record of one volume.
-func (d *Discovery) record(ctx context.Context, account string, v cloud.Volume, instanceType string) error {
-	rec, found, err := d.volumes.Get(ctx, account, v.ID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		rec = model.Volume{Account: account, ID: v.ID}
-	}
-	rec.Region = v.Region
-	rec.SizeGiB = v.SizeGiB
-	rec.Type = v.Type
-	rec.IOPS = v.IOPS
-	rec.Throughput = v.Throughput
-	rec.AttachedTo = v.AttachedTo
-	if instanceType != "" || v.AttachedTo == "" {
-		rec.InstanceType = instanceType
-	}
-	if src := v.Tags[cloud.TagSource]; src != "" {
-		rec.SourceID = src
-		rec.ArrayID = v.Tags[cloud.TagArray]
-	}
-	status, err := d.status(ctx, account, rec, v)
-	if err != nil {
-		return err
-	}
-	rec.Status = status
-	_, err = d.volumes.Put(ctx, rec)
-	return err
+func discoveryFields() []string {
+	return []string{"id", "region", "size_gib", "type", "iops", "throughput", "attached_to", "instance_type", "source_id", "array_id", "members", "status", "updated_at"}
 }
 
-// status decides a volume's status from what the cloud and the store say.
-func (d *Discovery) status(ctx context.Context, account string, rec model.Volume, v cloud.Volume) (model.Status, error) {
-	switch {
-	case v.Tags[cloud.TagSource] != "":
-		return model.StatusMember, nil
-	case rec.Status == model.StatusMigrating || rec.Status == model.StatusManaged:
-		return rec.Status, nil // the platform is working on it: not ours to change
-	case v.AttachedTo == "":
-		return model.StatusDetached, nil
+func (d *Discovery) loadAccountVolumes(ctx context.Context, account string) ([]model.Volume, map[string]model.Volume, error) {
+	entry := d.cache[account]
+	var since time.Time
+	snapshot := map[string]model.Volume{}
+	where := []store.Cond{store.Eq("account", account)}
+	if entry != nil && !entry.maxUpdatedAt.IsZero() {
+		since = entry.maxUpdatedAt
+		snapshot = maps.Clone(entry.vols)
+		where = append(where, store.Gte("updated_at", since))
+	} else {
+		where = append(where, store.Ne("status", model.StatusDeleted))
 	}
-	_, connected, err := d.connections.Get(ctx, account, v.AttachedTo)
-	if err != nil {
-		return "", err
+	maxUpdatedAt := since
+	after := ""
+	for {
+		var page []model.Volume
+		var next string
+		if err := retryStore(ctx, func() error {
+			var ferr error
+			page, next, ferr = d.volumes.Find(ctx, store.Query{Where: where, Fields: discoveryFields(), Limit: store.MaxFindLimit, After: after})
+			return ferr
+		}); err != nil {
+			return nil, nil, err
+		}
+		for _, rec := range page {
+			if rec.UpdatedAt.After(maxUpdatedAt) {
+				maxUpdatedAt = rec.UpdatedAt
+			}
+			if rec.Status == model.StatusDeleted {
+				delete(snapshot, rec.ID)
+			} else {
+				snapshot[rec.ID] = rec
+			}
+		}
+		if next == "" {
+			break
+		}
+		after = next
+	}
+	if d.cache == nil {
+		d.cache = map[string]*volumeCache{}
+	}
+	d.cache[account] = &volumeCache{vols: maps.Clone(snapshot), maxUpdatedAt: maxUpdatedAt}
+	ids := slices.Sorted(maps.Keys(snapshot))
+	list := make([]model.Volume, len(ids))
+	for i, id := range ids {
+		list[i] = snapshot[id]
+	}
+	return list, snapshot, nil
+}
+
+func (d *Discovery) loadSourceMembers(ctx context.Context, account, source string) ([]model.Volume, map[string]model.Volume, error) {
+	var list []model.Volume
+	byID := map[string]model.Volume{}
+	after := ""
+	for {
+		var page []model.Volume
+		var next string
+		if err := retryStore(ctx, func() error {
+			var ferr error
+			page, next, ferr = d.volumes.Find(ctx, store.Query{
+				Where:  []store.Cond{store.Eq("account", account), store.Eq("source_id", source), store.Eq("status", model.StatusMember)},
+				Fields: discoveryFields(), Limit: store.MaxFindLimit, After: after,
+			})
+			return ferr
+		}); err != nil {
+			return nil, nil, err
+		}
+		for _, rec := range page {
+			list = append(list, rec)
+			byID[rec.ID] = rec
+		}
+		if next == "" {
+			return list, byID, nil
+		}
+		after = next
+	}
+}
+
+func (d *Discovery) loadAccountConnections(ctx context.Context, account string) (map[string]bool, error) {
+	connected := map[string]bool{}
+	after := ""
+	for {
+		var page []model.Connection
+		var next string
+		if err := retryStore(ctx, func() error {
+			var ferr error
+			page, next, ferr = d.connections.Find(ctx, store.Query{
+				Where: []store.Cond{store.Eq("account", account)}, Fields: []string{"id"}, Limit: store.MaxFindLimit, After: after,
+			})
+			return ferr
+		}); err != nil {
+			return nil, err
+		}
+		for _, c := range page {
+			connected[c.Instance] = true
+		}
+		if next == "" {
+			return connected, nil
+		}
+		after = next
+	}
+}
+
+func resolveStatus(rec model.Volume, found bool, v cloud.Volume, connected bool) model.Status {
+	if v.Tags[cloud.TagSource] != "" {
+		if found && rec.Status == model.StatusDeleted {
+			return model.StatusDeleted // never resurrect retired members
+		}
+		return model.StatusMember
+	}
+	if found && (rec.Status == model.StatusMigrating || rec.Status == model.StatusManaged || rec.Status == model.StatusDeleted) {
+		return rec.Status
+	}
+	if v.AttachedTo == "" {
+		return model.StatusDetached
 	}
 	if connected {
-		return model.StatusMonitored, nil
+		return model.StatusMonitored
 	}
-	return model.StatusUnmonitored, nil
+	return model.StatusUnmonitored
+}
+
+func newVolumeRecord(account string, v cloud.Volume, instType string, connected bool) model.Volume {
+	rec := model.Volume{
+		Account: account, ID: v.ID, Region: v.Region, SizeGiB: v.SizeGiB, Type: v.Type,
+		IOPS: v.IOPS, Throughput: v.Throughput, AttachedTo: v.AttachedTo, InstanceType: instType,
+		Status: resolveStatus(model.Volume{}, false, v, connected),
+	}
+	if v.AttachedTo == "" {
+		rec.InstanceType = ""
+	}
+	if src := v.Tags[cloud.TagSource]; src != "" {
+		rec.SourceID, rec.ArrayID = src, v.Tags[cloud.TagArray]
+	}
+	return rec
+}
+
+func diffVolume(rec model.Volume, v cloud.Volume, instType string, connected bool) store.Fields {
+	if rec.Status == model.StatusManaged || rec.Status == model.StatusDeleted {
+		return nil
+	}
+	desiredInst := ""
+	if v.AttachedTo != "" {
+		if instType != "" {
+			desiredInst = instType
+		} else if rec.AttachedTo == v.AttachedTo {
+			desiredInst = rec.InstanceType
+		}
+	}
+	diff := store.Fields{}
+	if rec.Region != v.Region {
+		diff["region"] = v.Region
+	}
+	if v.Tags[cloud.TagSource] != "" || rec.ArrayID == "" {
+		if rec.SizeGiB != v.SizeGiB {
+			diff["size_gib"] = v.SizeGiB
+		}
+		if rec.Type != v.Type {
+			diff["type"] = v.Type
+		}
+		if rec.IOPS != v.IOPS {
+			diff["iops"] = v.IOPS
+		}
+		if rec.Throughput != v.Throughput {
+			diff["throughput"] = v.Throughput
+		}
+	}
+	if rec.AttachedTo != v.AttachedTo {
+		diff["attached_to"] = v.AttachedTo
+	}
+	if rec.InstanceType != desiredInst {
+		diff["instance_type"] = desiredInst
+	}
+	if src := v.Tags[cloud.TagSource]; src != "" {
+		if rec.SourceID != src {
+			diff["source_id"] = src
+		}
+		if arr := v.Tags[cloud.TagArray]; rec.ArrayID != arr {
+			diff["array_id"] = arr
+		}
+	}
+	if st := resolveStatus(rec, true, v, connected); rec.Status != st {
+		diff["status"] = st
+	}
+	if len(diff) == 0 {
+		return nil
+	}
+	return diff
+}
+
+func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op, inserts []insertConflict) error {
+	insertByIdx := make(map[int]insertConflict, len(inserts))
+	for _, ic := range inserts {
+		insertByIdx[ic.idx] = ic
+	}
+	for start := 0; start < len(ops); start += store.MaxBulkOps {
+		end := min(start+store.MaxBulkOps, len(ops))
+		batch := ops[start:end]
+		batchIdx := make([]int, len(batch))
+		for i := range batch {
+			batchIdx[i] = start + i
+		}
+		var conflicts []insertConflict
+		for attempt := 0; len(batch) > 0; attempt++ {
+			var results []store.Result
+			if err := retryStore(ctx, func() error {
+				var berr error
+				results, berr = d.volumes.Bulk(ctx, batch)
+				return berr
+			}); err != nil {
+				return err
+			}
+			var retryBatch []store.Op
+			var retryIdx []int
+			for i, r := range results {
+				if r.Err == nil {
+					continue
+				}
+				if errors.Is(r.Err, store.ErrConditionFailed) {
+					if ic, ok := insertByIdx[batchIdx[i]]; ok {
+						conflicts = append(conflicts, ic)
+						continue
+					}
+				}
+				if errors.Is(r.Err, store.ErrUnavailable) || errors.Is(r.Err, store.ErrTimeout) {
+					retryBatch = append(retryBatch, batch[i])
+					retryIdx = append(retryIdx, batchIdx[i])
+					continue
+				}
+				return r.Err
+			}
+			if len(retryBatch) == 0 {
+				break
+			}
+			if attempt >= 5 {
+				return store.ErrUnavailable
+			}
+			if err := rt.Sleep(ctx, 100*time.Millisecond<<attempt); err != nil {
+				return err
+			}
+			batch, batchIdx = retryBatch, retryIdx
+		}
+		var updates []store.Op
+		for _, ic := range conflicts {
+			var rec model.Volume
+			var found bool
+			if err := retryStore(ctx, func() error {
+				var gerr error
+				rec, found, gerr = d.volumes.Get(ctx, account, ic.vol.ID, discoveryFields()...)
+				return gerr
+			}); err != nil {
+				return err
+			}
+			if found {
+				if diff := diffVolume(rec, ic.vol, ic.instType, ic.connected); diff != nil {
+					updates = append(updates, store.UpdateOp(account, ic.vol.ID, store.Update{
+						Set: diff,
+						If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
+					}))
+				}
+			}
+		}
+		if len(updates) > 0 {
+			if err := d.flushOps(ctx, account, updates, nil); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // sweep marks deleted the records, in the scanned regions, that this run
-// did not write: their volumes are gone from the cloud.
-func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, start time.Time) (int, error) {
+// did not see: their volumes are gone from the cloud.
+func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, seenIDs map[string]bool) (int, error) {
 	inScan := map[string]bool{}
 	for _, r := range scanned {
 		inScan[r] = true
@@ -341,20 +628,18 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 			return deleted, err
 		}
 		for _, rec := range recs {
-			if !inScan[rec.Region] {
+			if !inScan[rec.Region] || seenIDs[rec.ID] {
 				continue
 			}
 			switch rec.Status {
 			case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
 				continue // a managed volume's cloud volume is gone by design
 			}
-			if rec.UpdatedAt.Before(start) {
-				rec.Status = model.StatusDeleted
-				if _, err := d.volumes.Put(ctx, rec); err != nil {
-					return deleted, err
-				}
-				deleted++
+			rec.Status = model.StatusDeleted
+			if _, err := d.volumes.Put(ctx, rec); err != nil {
+				return deleted, err
 			}
+			deleted++
 		}
 		if next == "" {
 			return deleted, nil
@@ -407,19 +692,36 @@ func (d *Discovery) totals(ctx context.Context, account, source string) (int, er
 	}
 }
 
+// retryStore retries transient store errors on idempotent reads/conditional writes.
+func retryStore(ctx context.Context, fn func() error) error {
+	wait := 100 * time.Millisecond
+	var err error
+	for attempt := 0; attempt < 6; attempt++ {
+		err = fn()
+		if !errors.Is(err, store.ErrUnavailable) && !errors.Is(err, store.ErrTimeout) {
+			return err
+		}
+		if serr := rt.Sleep(ctx, wait); serr != nil {
+			return serr
+		}
+		wait = min(wait*2, 2*time.Second)
+	}
+	return err
+}
+
 // retry retries throttled and failed cloud calls a few times.
 func retry(ctx context.Context, fn func() error) error {
-	wait := 500 * time.Millisecond
+	wait := 250 * time.Millisecond
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 8; attempt++ {
 		err = fn()
 		if !errors.Is(err, cloud.ErrThrottled) && !errors.Is(err, cloud.ErrUnavailable) {
 			return err
 		}
-		if err := rt.Sleep(ctx, wait); err != nil {
-			return err
+		if serr := rt.Sleep(ctx, wait); serr != nil {
+			return serr
 		}
-		wait *= 2
+		wait = min(wait*2, 8*time.Second)
 	}
 	return err
 }
