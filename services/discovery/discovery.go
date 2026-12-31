@@ -256,43 +256,57 @@ type regionResult struct {
 // fetches instance types once for the region instead of per volume.
 func (d *Discovery) fetchRegion(ctx context.Context, account, region, source string, memberIDs []string) regionResult {
 	res := regionResult{region: region, instanceTypes: map[string]string{}}
-	token := ""
 	hasAttached := false
-	for {
-		var vols []cloud.Volume
-		var next string
-		err := retry(ctx, func() error {
-			var err error
-			page := cloud.Page{MaxResults: cloud.MaxResults, NextToken: token}
-			switch {
-			case source != "" && len(memberIDs) > 0:
-				vols, next, err = cloud.DescribeVolumes(ctx, account, region, memberIDs, page)
-			case source != "":
-				vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, page)
-			default:
-				vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, page)
-			}
-			return err
-		})
-		if errors.Is(err, cloud.ErrUnauthorized) {
-			return res // complete=false, err=nil: do not sweep unauthorized region
+
+	// FIX (chunk ID lists by cloud.MaxIDs = 1000): Previously targeted refresh
+	// passed memberIDs and attached instance IDs directly to DescribeVolumes /
+	// DescribeInstances, which fails with cloud.ErrInvalid if >1000 IDs exist.
+	var idChunks [][]string
+	if source != "" && len(memberIDs) > 0 {
+		for start := 0; start < len(memberIDs); start += cloud.MaxIDs {
+			idChunks = append(idChunks, memberIDs[start:min(start+cloud.MaxIDs, len(memberIDs))])
 		}
-		if err != nil {
-			res.err = err
-			return res
-		}
-		for _, v := range vols {
-			if v.AttachedTo != "" {
-				hasAttached = true
-			}
-		}
-		res.volumes = append(res.volumes, vols...)
-		if next == "" {
-			res.complete = true
-			break
-		}
-		token = next
+	} else {
+		idChunks = [][]string{nil}
 	}
+	for _, chunk := range idChunks {
+		token := ""
+		for {
+			var vols []cloud.Volume
+			var next string
+			err := retry(ctx, func() error {
+				var err error
+				page := cloud.Page{MaxResults: cloud.MaxResults, NextToken: token}
+				switch {
+				case source != "" && len(chunk) > 0:
+					vols, next, err = cloud.DescribeVolumes(ctx, account, region, chunk, page)
+				case source != "":
+					vols, next, err = cloud.DescribeVolumesByTags(ctx, account, region, map[string]string{cloud.TagSource: source}, page)
+				default:
+					vols, next, err = cloud.DescribeVolumes(ctx, account, region, nil, page)
+				}
+				return err
+			})
+			if errors.Is(err, cloud.ErrUnauthorized) {
+				return res // complete=false, err=nil: do not sweep unauthorized region
+			}
+			if err != nil {
+				res.err = err
+				return res
+			}
+			for _, v := range vols {
+				if v.AttachedTo != "" {
+					hasAttached = true
+				}
+			}
+			res.volumes = append(res.volumes, vols...)
+			if next == "" {
+				break
+			}
+			token = next
+		}
+	}
+	res.complete = true
 	if !hasAttached {
 		return res
 	}
@@ -306,14 +320,30 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 				ids = append(ids, v.AttachedTo)
 			}
 		}
-		var insts []cloud.Instance
-		if err := retry(ctx, func() error {
-			var cerr error
-			insts, _, cerr = cloud.DescribeInstances(ctx, account, region, ids, cloud.Page{MaxResults: cloud.MaxResults})
-			return cerr
-		}); err == nil {
-			for _, inst := range insts {
-				res.instanceTypes[inst.ID] = inst.Type
+		for start := 0; start < len(ids); start += cloud.MaxIDs {
+			chunk := ids[start:min(start+cloud.MaxIDs, len(ids))]
+			token := ""
+			for {
+				var insts []cloud.Instance
+				var next string
+				err := retry(ctx, func() error {
+					var cerr error
+					insts, next, cerr = cloud.DescribeInstances(ctx, account, region, chunk, cloud.Page{MaxResults: cloud.MaxResults, NextToken: token})
+					return cerr
+				})
+				if err != nil {
+					if errors.Is(err, rt.ErrJobTimeout) || errors.Is(err, rt.ErrShutdown) {
+						res.err = err
+					}
+					return res
+				}
+				for _, inst := range insts {
+					res.instanceTypes[inst.ID] = inst.Type
+				}
+				if next == "" {
+					break
+				}
+				token = next
 			}
 		}
 		return res
