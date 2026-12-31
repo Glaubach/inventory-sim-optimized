@@ -728,18 +728,8 @@ func (d *Discovery) totals(ctx context.Context, account, source string, existing
 
 	var ops []store.Op
 	for _, vol := range managed {
-		if vol.ArrayID == "" || vol.Members <= 0 {
-			continue
-		}
-		size, matched := 0, 0
-		for _, m := range membersBySource[vol.ID] {
-			if m.Status != model.StatusMember || m.ArrayID != vol.ArrayID || m.SizeGiB <= 0 {
-				continue
-			}
-			size += m.SizeGiB
-			matched++
-		}
-		if matched != vol.Members || size == vol.SizeGiB {
+		size, ok := arraySizeUpdate(vol, membersBySource[vol.ID])
+		if !ok {
 			continue
 		}
 		ops = append(ops, store.UpdateOp(account, vol.ID, store.Update{
@@ -751,6 +741,27 @@ func (d *Discovery) totals(ctx context.Context, account, source string, existing
 		return 0, err
 	}
 	return len(ops), nil
+}
+
+// arraySizeUpdate returns the updated array SizeGiB when all expected members
+// of vol.ArrayID are present with SizeGiB > 0 and their sum differs from
+// vol.SizeGiB.
+func arraySizeUpdate(vol model.Volume, members []model.Volume) (int, bool) {
+	if vol.Status != model.StatusManaged || vol.ArrayID == "" || vol.Members <= 0 {
+		return 0, false
+	}
+	size, matched := 0, 0
+	for _, m := range members {
+		if m.Status != model.StatusMember || m.ArrayID != vol.ArrayID || m.SizeGiB <= 0 {
+			continue
+		}
+		size += m.SizeGiB
+		matched++
+	}
+	if matched != vol.Members || size == vol.SizeGiB {
+		return 0, false
+	}
+	return size, true
 }
 
 // retryStore retries transient store errors on idempotent reads/conditional writes.
