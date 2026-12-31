@@ -182,6 +182,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	seenIDs := map[string]bool{}
 	var ops []store.Op
 	var insertVols []insertConflict
+	var newMembers []model.Volume
 	seen := 0
 	for _, res := range results {
 		if res.err != nil {
@@ -198,6 +199,10 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 				newRec := newVolumeRecord(account, v, instType, connected)
 				ops = append(ops, store.PutOp(newRec, store.Missing("rev")))
 				insertVols = append(insertVols, insertConflict{idx: len(ops) - 1, vol: v, instType: instType, connected: connected})
+				existingByID[v.ID] = newRec
+				if newRec.SourceID != "" {
+					newMembers = append(newMembers, newRec)
+				}
 				continue
 			}
 			if diff := diffVolume(rec, v, instType, connected); diff != nil {
@@ -205,6 +210,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 					Set: diff,
 					If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
 				}))
+				existingByID[v.ID] = applyDiff(rec, diff)
 			}
 		}
 		// FIX (only sweep cleanly-scanned regions): Previously failed or
@@ -214,7 +220,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 			scanned = append(scanned, res.region)
 		}
 	}
-	if err := d.flushOps(ctx, account, ops, insertVols); err != nil {
+	if err := d.flushOps(ctx, account, ops, insertVols, existingByID); err != nil {
 		return err
 	}
 	deleted := 0
@@ -223,7 +229,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 			return err
 		}
 	}
-	updated, err := d.totals(ctx, account, sc.source)
+	updated, err := d.totals(ctx, account, sc.source, existingList, existingByID, newMembers)
 	if err != nil {
 		return err
 	}
@@ -532,7 +538,23 @@ func diffVolume(rec model.Volume, v cloud.Volume, instType string, connected boo
 	return diff
 }
 
-func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op, inserts []insertConflict) error {
+func applyDiff(rec model.Volume, diff store.Fields) model.Volume {
+	if v, ok := diff["size_gib"].(int); ok {
+		rec.SizeGiB = v
+	}
+	if v, ok := diff["source_id"].(string); ok {
+		rec.SourceID = v
+	}
+	if v, ok := diff["array_id"].(string); ok {
+		rec.ArrayID = v
+	}
+	if v, ok := diff["status"].(model.Status); ok {
+		rec.Status = v
+	}
+	return rec
+}
+
+func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op, inserts []insertConflict, existingByID map[string]model.Volume) error {
 	insertByIdx := make(map[int]insertConflict, len(inserts))
 	for _, ic := range inserts {
 		insertByIdx[ic.idx] = ic
@@ -601,11 +623,16 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 						Set: diff,
 						If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
 					}))
+					if existingByID != nil {
+						existingByID[ic.vol.ID] = applyDiff(rec, diff)
+					}
+				} else if existingByID != nil {
+					existingByID[ic.vol.ID] = rec
 				}
 			}
 		}
 		if len(updates) > 0 {
-			if err := d.flushOps(ctx, account, updates, nil); err != nil {
+			if err := d.flushOps(ctx, account, updates, nil, nil); err != nil {
 				return err
 			}
 		}
@@ -646,54 +673,84 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 			},
 		}))
 	}
-	if err := d.flushOps(ctx, account, ops, nil); err != nil {
+	if err := d.flushOps(ctx, account, ops, nil, nil); err != nil {
 		return 0, err
 	}
 	return len(ops), nil
 }
 
-// totals sets each managed volume's size, IOPS and throughput to the sums
-// over its members: every managed volume's, or only source's.
-func (d *Discovery) totals(ctx context.Context, account, source string) (int, error) {
-	where := []store.Cond{store.Eq("account", account), store.Eq("status", model.StatusManaged)}
-	if source != "" {
-		where = append(where, store.Eq("id", source))
-	}
-	updated := 0
-	after := ""
-	for {
-		vols, next, err := d.volumes.Find(ctx, store.Query{Where: where, Limit: 500, After: after})
-		if err != nil {
-			return updated, err
+// totals brings each managed volume's SizeGiB in step with its current array.
+//
+// FIX (in-memory totals + ArrayID filtering + SizeGiB-only conditional Update):
+// Previously totals() queried every managed volume and then ran a separate
+// Limit:100 Find per managed volume, summed across all members (ignoring
+// ArrayID and completeness), and overwrote SizeGiB/IOPS/Throughput via Put.
+// That caused N+1 store reads, truncated >100 historical members, inflated
+// IOPS/throughput from gp3 minimums (3000 IOPS / 125 MB/s per member), and
+// clobbered collector fields. We compute SizeGiB in memory from prefetched
+// members matching vol.ArrayID and batch conditional Updates via flushOps.
+func (d *Discovery) totals(ctx context.Context, account, source string, existing []model.Volume, byID map[string]model.Volume, newMembers []model.Volume) (int, error) {
+	membersBySource := map[string][]model.Volume{}
+	for _, rec := range existing {
+		cur := byID[rec.ID]
+		if cur.Status == model.StatusMember && cur.SourceID != "" {
+			membersBySource[cur.SourceID] = append(membersBySource[cur.SourceID], cur)
 		}
-		for _, vol := range vols {
-			members, _, err := d.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("source_id", vol.ID)}, Limit: 100})
-			if err != nil {
-				return updated, err
+	}
+	for _, m := range newMembers {
+		cur := byID[m.ID]
+		if cur.Status == model.StatusMember && cur.SourceID != "" {
+			membersBySource[cur.SourceID] = append(membersBySource[cur.SourceID], cur)
+		}
+	}
+
+	var managed []model.Volume
+	if source != "" {
+		var vol model.Volume
+		var found bool
+		if err := retryStore(ctx, func() error {
+			var gerr error
+			vol, found, gerr = d.volumes.Get(ctx, account, source, discoveryFields()...)
+			return gerr
+		}); err != nil {
+			return 0, err
+		}
+		if found && vol.Status == model.StatusManaged {
+			managed = []model.Volume{vol}
+		}
+	} else {
+		for _, rec := range existing {
+			if cur := byID[rec.ID]; cur.Status == model.StatusManaged {
+				managed = append(managed, cur)
 			}
-			size, iops, tput := 0, 0, 0
-			for _, m := range members {
-				if m.Status != model.StatusMember {
-					continue
-				}
-				size += m.SizeGiB
-				iops += m.IOPS
-				tput += m.Throughput
-			}
-			if size == 0 || (size == vol.SizeGiB && iops == vol.IOPS && tput == vol.Throughput) {
+		}
+	}
+
+	var ops []store.Op
+	for _, vol := range managed {
+		if vol.ArrayID == "" || vol.Members <= 0 {
+			continue
+		}
+		size, matched := 0, 0
+		for _, m := range membersBySource[vol.ID] {
+			if m.Status != model.StatusMember || m.ArrayID != vol.ArrayID || m.SizeGiB <= 0 {
 				continue
 			}
-			vol.SizeGiB, vol.IOPS, vol.Throughput = size, iops, tput
-			if _, err := d.volumes.Put(ctx, vol); err != nil {
-				return updated, err
-			}
-			updated++
+			size += m.SizeGiB
+			matched++
 		}
-		if next == "" {
-			return updated, nil
+		if matched != vol.Members || size == vol.SizeGiB {
+			continue
 		}
-		after = next
+		ops = append(ops, store.UpdateOp(account, vol.ID, store.Update{
+			Set: store.Fields{"size_gib": size},
+			If:  []store.Cond{store.Eq("status", model.StatusManaged), store.Eq("array_id", vol.ArrayID)},
+		}))
 	}
+	if err := d.flushOps(ctx, account, ops, nil, nil); err != nil {
+		return 0, err
+	}
+	return len(ops), nil
 }
 
 // retryStore retries transient store errors on idempotent reads/conditional writes.
