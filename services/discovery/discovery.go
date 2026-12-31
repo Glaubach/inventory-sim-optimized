@@ -219,7 +219,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	}
 	deleted := 0
 	if sc.source == "" { // a refresh saw one array, not the region
-		if deleted, err = d.sweep(ctx, account, scanned, seenIDs); err != nil {
+		if deleted, err = d.sweep(ctx, account, scanned, existingList, seenIDs); err != nil {
 			return err
 		}
 	}
@@ -613,39 +613,43 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 	return nil
 }
 
-// sweep marks deleted the records, in the scanned regions, that this run
+// sweep marks deleted the records, in cleanly-scanned regions, that this run
 // did not see: their volumes are gone from the cloud.
-func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, seenIDs map[string]bool) (int, error) {
+//
+// FIX (eliminate redundant store scan + safe conditional bulk sweep):
+// Previously sweep() re-scanned the entire account's volumes from the store
+// and issued an unconditional full-document Put per deleted volume. Reusing the
+// already-prefetched existingList removes the extra full-account scan; checking
+// !seenIDs[rec.ID] with store.OlderThan("created_at", 2m) protects newly
+// created records under cloud.lag and is immune to clock.skew; and batching
+// status-guarded UpdateOps via flushOps avoids clobbering concurrent writes.
+func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, existing []model.Volume, seenIDs map[string]bool) (int, error) {
 	inScan := map[string]bool{}
 	for _, r := range scanned {
 		inScan[r] = true
 	}
-	deleted := 0
-	after := ""
-	for {
-		recs, next, err := d.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 500, After: after})
-		if err != nil {
-			return deleted, err
+	var ops []store.Op
+	for _, rec := range existing {
+		if !inScan[rec.Region] || seenIDs[rec.ID] {
+			continue
 		}
-		for _, rec := range recs {
-			if !inScan[rec.Region] || seenIDs[rec.ID] {
-				continue
-			}
-			switch rec.Status {
-			case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
-				continue // a managed volume's cloud volume is gone by design
-			}
-			rec.Status = model.StatusDeleted
-			if _, err := d.volumes.Put(ctx, rec); err != nil {
-				return deleted, err
-			}
-			deleted++
+		switch rec.Status {
+		case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
+			continue // a managed volume's cloud volume is gone by design
 		}
-		if next == "" {
-			return deleted, nil
-		}
-		after = next
+		ops = append(ops, store.UpdateOp(account, rec.ID, store.Update{
+			Set: store.Fields{"status": model.StatusDeleted},
+			If: []store.Cond{
+				store.Eq("status", rec.Status),
+				store.NotIn("status", model.StatusDeleted, model.StatusMigrating, model.StatusManaged),
+				store.OlderThan("created_at", 2*time.Minute),
+			},
+		}))
 	}
+	if err := d.flushOps(ctx, account, ops, nil); err != nil {
+		return 0, err
+	}
+	return len(ops), nil
 }
 
 // totals sets each managed volume's size, IOPS and throughput to the sums
