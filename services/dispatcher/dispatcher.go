@@ -138,17 +138,18 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		log.Info("dispatched")
 		return nil
 	}
-	// FIX (conditional field-level undo Update): Previously unconditional Put
-	// wiped collector fields and could overwrite statuswriter progress if the
-	// agent received the command before Post timed out. Only undo while our
-	// action is still migrating.
-	if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
-		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
-		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
-	}); uerr != nil {
-		return uerr
-	}
+	// FIX (only undo migrating on ErrGone, not ErrTimeout): Per agentapi,
+	// ErrGone guarantees the command was not delivered, whereas ErrTimeout
+	// means it may have been delivered. Undoing on ErrTimeout would revert
+	// status/action_id and cause statuswriter to drop reports if the agent is
+	// actually running the command.
 	if errors.Is(err, agentapi.ErrGone) {
+		if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+			Set: store.Fields{"status": prevStatus, "action_id": prevAction},
+			If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
+		}); uerr != nil {
+			return uerr
+		}
 		log.Info("agent gone; dropping")
 		return nil
 	}
