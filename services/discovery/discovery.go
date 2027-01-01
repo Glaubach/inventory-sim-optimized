@@ -229,7 +229,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	}
 	deleted := 0
 	if sc.source == "" { // a refresh saw one array, not the region
-		if deleted, err = d.sweep(ctx, account, scanned, existingList, seenIDs); err != nil {
+		if deleted, err = d.sweep(ctx, account, scanned, existingList, existingByID, seenIDs); err != nil {
 			return err
 		}
 	}
@@ -689,12 +689,13 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 // !seenIDs[rec.ID] with store.OlderThan("created_at", 2m) protects newly
 // created records under cloud.lag and is immune to clock.skew; and batching
 // status-guarded UpdateOps via flushOps avoids clobbering concurrent writes.
-func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, existing []model.Volume, seenIDs map[string]bool) (int, error) {
+func (d *Discovery) sweep(ctx context.Context, account string, scanned []string, existing []model.Volume, byID map[string]model.Volume, seenIDs map[string]bool) (int, error) {
 	inScan := map[string]bool{}
 	for _, r := range scanned {
 		inScan[r] = true
 	}
 	var ops []store.Op
+	var sweptIDs []string
 	for _, rec := range existing {
 		if !inScan[rec.Region] || seenIDs[rec.ID] {
 			continue
@@ -703,6 +704,7 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 		case model.StatusDeleted, model.StatusMigrating, model.StatusManaged:
 			continue // a managed volume's cloud volume is gone by design
 		}
+		sweptIDs = append(sweptIDs, rec.ID)
 		ops = append(ops, store.UpdateOp(account, rec.ID, store.Update{
 			Set: store.Fields{"status": model.StatusDeleted},
 			If: []store.Cond{
@@ -714,6 +716,14 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 	}
 	if err := d.flushOps(ctx, account, ops, nil, nil); err != nil {
 		return 0, err
+	}
+	// FIX (exclude swept members from same-run totals): Previously sweep() did
+	// not update the in-memory byID map, so totals() still saw swept members as
+	// StatusMember in the same run.
+	for _, id := range sweptIDs {
+		cur := byID[id]
+		cur.Status = model.StatusDeleted
+		byID[id] = cur
 	}
 	return len(ops), nil
 }
