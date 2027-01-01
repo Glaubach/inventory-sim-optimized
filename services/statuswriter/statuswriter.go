@@ -66,12 +66,22 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	// FIX (verify report belongs to the volume's current migrating action):
+	// FIX (verify report belongs to the volume's current migrating action, while
+	// allowing redelivered ReportSucceeded to finish retire/refresh):
 	// Previously handle() only compared rep.At (agent clock) against
 	// vol.ActionAt (dispatcher clock), which dropped valid reports under
-	// clock.skew and never checked rep.ActionID == vol.ActionID—allowing stale
-	// or duplicate reports from another action to regress status, create stray
-	// member stubs, or retire the current array's members.
+	// clock.skew and never checked rep.ActionID == vol.ActionID. Also, if
+	// retire() or queue.Send failed after Update moved vol to StatusManaged, a
+	// redelivered ReportSucceeded was dropped because Status was no longer
+	// StatusMigrating. Now redelivered ReportSucceeded for vol.ArrayID finishes
+	// idempotent retire() + DiscoveryRefresh.
+	if rep.State == model.ReportSucceeded && vol.Status == model.StatusManaged && vol.ArrayID == rep.ActionID {
+		if err := w.retire(ctx, vol); err != nil {
+			return err
+		}
+		body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
+		return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
+	}
 	if vol.Status != model.StatusMigrating || vol.ActionID != rep.ActionID {
 		log.Info("report does not match current migrating action; dropping", "status", vol.Status, "current_action", vol.ActionID)
 		return nil
