@@ -341,9 +341,13 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 					return cerr
 				})
 				if err != nil {
-					if errors.Is(err, rt.ErrJobTimeout) || errors.Is(err, rt.ErrShutdown) {
-						res.err = err
-					}
+					// FIX (propagate DescribeInstances cloud errors): Previously
+					// non-timeout DescribeInstances errors were swallowed, leaving
+					// newly attached volumes with empty InstanceType until the next
+					// scheduled run. Marking res.err ensures the job retries while
+					// preserving other completed regions.
+					res.complete = false
+					res.err = err
 					return res
 				}
 				for _, inst := range insts {
@@ -367,9 +371,10 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 			return cerr
 		})
 		if err != nil {
-			if errors.Is(err, rt.ErrJobTimeout) || errors.Is(err, rt.ErrShutdown) {
-				res.err = err
-			}
+			// FIX (propagate DescribeInstances cloud errors): Same as refresh,
+			// do not silently accept a region whose instance listing failed.
+			res.complete = false
+			res.err = err
 			return res
 		}
 		for _, inst := range insts {
