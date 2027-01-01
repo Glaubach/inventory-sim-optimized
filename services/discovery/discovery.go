@@ -14,8 +14,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 	"maps"
 	"slices"
+	"strconv"
 	"time"
 
 	"inventory/infra/cloud"
@@ -121,7 +123,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	if sc.region == "" {
 		// FIX (retry cloud.Regions): Previously cloud.Regions was called without
 		// retry, so a single transient cloud error aborted the whole job.
-		if err := retry(ctx, func() error {
+		if err := retry(ctx, account+":regions", func() error {
 			var rerr error
 			regions, rerr = cloud.Regions(ctx, account)
 			return rerr
@@ -224,7 +226,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 			scanned = append(scanned, res.region)
 		}
 	}
-	if err := d.flushOps(ctx, account, ops, insertVols, existingByID); err != nil {
+	if _, err := d.flushOps(ctx, account, ops, insertVols, existingByID); err != nil {
 		return err
 	}
 	deleted := 0
@@ -283,7 +285,7 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 		for {
 			var vols []cloud.Volume
 			var next string
-			err := retry(ctx, func() error {
+			err := retry(ctx, account+":"+region+":vols", func() error {
 				var err error
 				page := cloud.Page{MaxResults: cloud.MaxResults, NextToken: token}
 				switch {
@@ -335,7 +337,7 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 			for {
 				var insts []cloud.Instance
 				var next string
-				err := retry(ctx, func() error {
+				err := retry(ctx, account+":"+region+":insts", func() error {
 					var cerr error
 					insts, next, cerr = cloud.DescribeInstances(ctx, account, region, chunk, cloud.Page{MaxResults: cloud.MaxResults, NextToken: token})
 					return cerr
@@ -365,7 +367,7 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 	for {
 		var insts []cloud.Instance
 		var next string
-		err := retry(ctx, func() error {
+		err := retry(ctx, account+":"+region+":insts", func() error {
 			var cerr error
 			insts, next, cerr = cloud.DescribeInstances(ctx, account, region, nil, cloud.Page{MaxResults: cloud.MaxResults, NextToken: instToken})
 			return cerr
@@ -408,7 +410,7 @@ func (d *Discovery) loadAccountVolumes(ctx context.Context, account string) ([]m
 	for {
 		var page []model.Volume
 		var next string
-		if err := retryStore(ctx, func() error {
+		if err := retryStore(ctx, account+":load-vols", func() error {
 			var ferr error
 			page, next, ferr = d.volumes.Find(ctx, store.Query{Where: where, Fields: discoveryFields(), Limit: store.MaxFindLimit, After: after})
 			return ferr
@@ -449,7 +451,7 @@ func (d *Discovery) loadSourceMembers(ctx context.Context, account, source strin
 	for {
 		var page []model.Volume
 		var next string
-		if err := retryStore(ctx, func() error {
+		if err := retryStore(ctx, account+":load-members", func() error {
 			var ferr error
 			page, next, ferr = d.volumes.Find(ctx, store.Query{
 				Where:  []store.Cond{store.Eq("account", account), store.Eq("source_id", source), store.Eq("status", model.StatusMember)},
@@ -476,7 +478,7 @@ func (d *Discovery) loadAccountConnections(ctx context.Context, account string) 
 	for {
 		var page []model.Connection
 		var next string
-		if err := retryStore(ctx, func() error {
+		if err := retryStore(ctx, account+":load-conns", func() error {
 			var ferr error
 			page, next, ferr = d.connections.Find(ctx, store.Query{
 				Where: []store.Cond{store.Eq("account", account)}, Fields: []string{"id"}, Limit: store.MaxFindLimit, After: after,
@@ -598,11 +600,15 @@ func applyDiff(rec model.Volume, diff store.Fields) model.Volume {
 	return rec
 }
 
-func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op, inserts []insertConflict, existingByID map[string]model.Volume) error {
+// FIX (return actual modified count from flushOps): Previously sweep() and
+// totals() returned len(ops), over-reporting when conditional updates did not
+// match (e.g. young volumes protected by OlderThan("created_at", 2m)).
+func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op, inserts []insertConflict, existingByID map[string]model.Volume) (int, error) {
 	insertByIdx := make(map[int]insertConflict, len(inserts))
 	for _, ic := range inserts {
 		insertByIdx[ic.idx] = ic
 	}
+	modified := 0
 	for start := 0; start < len(ops); start += store.MaxBulkOps {
 		end := min(start+store.MaxBulkOps, len(ops))
 		batch := ops[start:end]
@@ -613,17 +619,20 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 		var conflicts []insertConflict
 		for attempt := 0; len(batch) > 0; attempt++ {
 			var results []store.Result
-			if err := retryStore(ctx, func() error {
+			if err := retryStore(ctx, account+":bulk", func() error {
 				var berr error
 				results, berr = d.volumes.Bulk(ctx, batch)
 				return berr
 			}); err != nil {
-				return err
+				return modified, err
 			}
 			var retryBatch []store.Op
 			var retryIdx []int
 			for i, r := range results {
 				if r.Err == nil {
+					if r.Modified {
+						modified++
+					}
 					continue
 				}
 				if errors.Is(r.Err, store.ErrConditionFailed) {
@@ -637,16 +646,16 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 					retryIdx = append(retryIdx, batchIdx[i])
 					continue
 				}
-				return r.Err
+				return modified, r.Err
 			}
 			if len(retryBatch) == 0 {
 				break
 			}
 			if attempt >= 5 {
-				return store.ErrUnavailable
+				return modified, store.ErrUnavailable
 			}
-			if err := rt.Sleep(ctx, 100*time.Millisecond<<attempt); err != nil {
-				return err
+			if err := rt.Sleep(ctx, jitterWait(account+":bulk-item", attempt, 100*time.Millisecond, 2*time.Second)); err != nil {
+				return modified, err
 			}
 			batch, batchIdx = retryBatch, retryIdx
 		}
@@ -654,12 +663,12 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 		for _, ic := range conflicts {
 			var rec model.Volume
 			var found bool
-			if err := retryStore(ctx, func() error {
+			if err := retryStore(ctx, account+":conflict-get", func() error {
 				var gerr error
 				rec, found, gerr = d.volumes.Get(ctx, account, ic.vol.ID, discoveryFields()...)
 				return gerr
 			}); err != nil {
-				return err
+				return modified, err
 			}
 			if found {
 				if diff := diffVolume(rec, ic.vol, ic.instType, ic.connected); diff != nil {
@@ -676,12 +685,14 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 			}
 		}
 		if len(updates) > 0 {
-			if err := d.flushOps(ctx, account, updates, nil, nil); err != nil {
-				return err
+			n, err := d.flushOps(ctx, account, updates, nil, nil)
+			modified += n
+			if err != nil {
+				return modified, err
 			}
 		}
 	}
-	return nil
+	return modified, nil
 }
 
 // sweep marks deleted the records, in cleanly-scanned regions, that this run
@@ -719,8 +730,9 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 			},
 		}))
 	}
-	if err := d.flushOps(ctx, account, ops, nil, nil); err != nil {
-		return 0, err
+	modified, err := d.flushOps(ctx, account, ops, nil, nil)
+	if err != nil {
+		return modified, err
 	}
 	// FIX (exclude swept members from same-run totals): Previously sweep() did
 	// not update the in-memory byID map, so totals() still saw swept members as
@@ -730,7 +742,7 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 		cur.Status = model.StatusDeleted
 		byID[id] = cur
 	}
-	return len(ops), nil
+	return modified, nil
 }
 
 // totals brings each managed volume's SizeGiB in step with its current array.
@@ -762,7 +774,7 @@ func (d *Discovery) totals(ctx context.Context, account, source string, existing
 	if source != "" {
 		var vol model.Volume
 		var found bool
-		if err := retryStore(ctx, func() error {
+		if err := retryStore(ctx, account+":get-source", func() error {
 			var gerr error
 			vol, found, gerr = d.volumes.Get(ctx, account, source, discoveryFields()...)
 			return gerr
@@ -791,10 +803,7 @@ func (d *Discovery) totals(ctx context.Context, account, source string, existing
 			If:  []store.Cond{store.Eq("status", model.StatusManaged), store.Eq("array_id", vol.ArrayID)},
 		}))
 	}
-	if err := d.flushOps(ctx, account, ops, nil, nil); err != nil {
-		return 0, err
-	}
-	return len(ops), nil
+	return d.flushOps(ctx, account, ops, nil, nil)
 }
 
 // arraySizeUpdate returns the updated array SizeGiB when all expected members
@@ -818,36 +827,49 @@ func arraySizeUpdate(vol model.Volume, members []model.Volume) (int, bool) {
 	return size, true
 }
 
+// FIX (deterministic jittered backoff): Previously retry() and retryStore()
+// slept for unjittered powers of two, which can synchronize retries across
+// parallel region goroutines. Hashing (key, attempt) with hash/fnv spreads
+// sleeps across [wait/2, wait] while staying deterministic for the same seed.
+func jitterWait(key string, attempt int, base, maxWait time.Duration) time.Duration {
+	wait := min(base<<min(attempt, 10), maxWait)
+	half := wait / 2
+	if half <= 0 {
+		return wait
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	var buf [24]byte
+	_, _ = h.Write(strconv.AppendInt(buf[:0], int64(attempt), 10))
+	return half + time.Duration(h.Sum64()%uint64(half+1))
+}
+
 // retryStore retries transient store errors on idempotent reads/conditional writes.
-func retryStore(ctx context.Context, fn func() error) error {
-	wait := 100 * time.Millisecond
+func retryStore(ctx context.Context, key string, fn func() error) error {
 	var err error
 	for attempt := 0; attempt < 6; attempt++ {
 		err = fn()
 		if !errors.Is(err, store.ErrUnavailable) && !errors.Is(err, store.ErrTimeout) {
 			return err
 		}
-		if serr := rt.Sleep(ctx, wait); serr != nil {
+		if serr := rt.Sleep(ctx, jitterWait(key, attempt, 100*time.Millisecond, 2*time.Second)); serr != nil {
 			return serr
 		}
-		wait = min(wait*2, 2*time.Second)
 	}
 	return err
 }
 
 // retry retries throttled and failed cloud calls a few times.
-func retry(ctx context.Context, fn func() error) error {
-	wait := 250 * time.Millisecond
+func retry(ctx context.Context, key string, fn func() error) error {
 	var err error
 	for attempt := 0; attempt < 8; attempt++ {
 		err = fn()
 		if !errors.Is(err, cloud.ErrThrottled) && !errors.Is(err, cloud.ErrUnavailable) {
 			return err
 		}
-		if serr := rt.Sleep(ctx, wait); serr != nil {
+		if serr := rt.Sleep(ctx, jitterWait(key, attempt, 250*time.Millisecond, 8*time.Second)); serr != nil {
 			return serr
 		}
-		wait = min(wait*2, 8*time.Second)
 	}
 	return err
 }
