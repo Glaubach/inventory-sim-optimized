@@ -21,7 +21,7 @@ func TestResolveStatus(t *testing.T) {
 	}{
 		{"retired member stays deleted", model.Volume{Status: model.StatusDeleted}, true, cloud.Volume{Tags: memberTags, AttachedTo: "i-1"}, true, model.StatusDeleted},
 		{"new member", model.Volume{}, false, cloud.Volume{Tags: memberTags}, false, model.StatusMember},
-		{"deleted volume stays deleted", model.Volume{Status: model.StatusDeleted}, true, cloud.Volume{AttachedTo: "i-1"}, true, model.StatusDeleted},
+		{"deleted normal volume recovers", model.Volume{Status: model.StatusDeleted}, true, cloud.Volume{AttachedTo: "i-1"}, true, model.StatusMonitored},
 		{"managed preserved", model.Volume{Status: model.StatusManaged}, true, cloud.Volume{AttachedTo: "i-1"}, true, model.StatusManaged},
 		{"migrating preserved", model.Volume{Status: model.StatusMigrating}, true, cloud.Volume{}, false, model.StatusMigrating},
 		{"detached", model.Volume{Status: model.StatusMonitored}, true, cloud.Volume{}, false, model.StatusDetached},
@@ -62,16 +62,26 @@ func TestDiffVolume(t *testing.T) {
 		}
 	})
 
-	t.Run("managed and deleted return nil", func(t *testing.T) {
+	t.Run("managed and deleted member return nil while deleted normal recovers", func(t *testing.T) {
 		changed := baseVol
 		changed.SizeGiB = 500
 		changed.AttachedTo = ""
-		for _, st := range []model.Status{model.StatusManaged, model.StatusDeleted} {
-			rec := baseRec
-			rec.Status = st
-			if diff := diffVolume(rec, changed, "", false); diff != nil {
-				t.Errorf("status %q: expected nil diff, got %v", st, diff)
-			}
+		managed := baseRec
+		managed.Status = model.StatusManaged
+		if diff := diffVolume(managed, changed, "", false); diff != nil {
+			t.Errorf("managed: expected nil diff, got %v", diff)
+		}
+		deletedMember := baseRec
+		deletedMember.Status = model.StatusDeleted
+		memberVol := changed
+		memberVol.Tags = map[string]string{cloud.TagSource: "vol-src", cloud.TagArray: "arr-old"}
+		if diff := diffVolume(deletedMember, memberVol, "", false); diff != nil {
+			t.Errorf("deleted member: expected nil diff, got %v", diff)
+		}
+		deletedNormal := baseRec
+		deletedNormal.Status = model.StatusDeleted
+		if diff := diffVolume(deletedNormal, baseVol, "m6i.large", true); diff == nil || diff["status"] != model.StatusMonitored {
+			t.Errorf("deleted normal: expected recovery to monitored, got %v", diff)
 		}
 	})
 

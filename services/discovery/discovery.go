@@ -142,6 +142,7 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	var refreshIDs []string
 	var existingList []model.Volume
 	var existingByID map[string]model.Volume
+	var connectedInsts map[string]bool
 	var err error
 	if sc.source != "" {
 		existingList, existingByID, err = d.loadSourceMembers(ctx, account, sc.source)
@@ -150,6 +151,17 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 		}
 		for _, m := range existingList {
 			refreshIDs = append(refreshIDs, m.ID)
+		}
+	} else {
+		// FIX (load store records before listing cloud): Previously cloud
+		// regions were scanned before loadAccountVolumes, so a volume created
+		// after a region's scan finished could appear in existingList without
+		// being in seenIDs and get wrongly swept on a slow/throttled run (>2m).
+		if existingList, existingByID, err = d.loadAccountVolumes(ctx, account); err != nil {
+			return err
+		}
+		if connectedInsts, err = d.loadAccountConnections(ctx, account); err != nil {
+			return err
 		}
 	}
 
@@ -168,16 +180,6 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 	}
 	if err := g.Wait(ctx); err != nil {
 		return err
-	}
-
-	var connectedInsts map[string]bool
-	if sc.source == "" {
-		if existingList, existingByID, err = d.loadAccountVolumes(ctx, account); err != nil {
-			return err
-		}
-		if connectedInsts, err = d.loadAccountConnections(ctx, account); err != nil {
-			return err
-		}
 	}
 
 	var scanned []string
@@ -520,7 +522,11 @@ func resolveStatus(rec model.Volume, found bool, v cloud.Volume, connected bool)
 		}
 		return model.StatusMember
 	}
-	if found && (rec.Status == model.StatusMigrating || rec.Status == model.StatusManaged || rec.Status == model.StatusDeleted) {
+	// FIX (allow wrongly deleted normal volumes to recover): Previously
+	// StatusDeleted was kept permanent for all volumes, unlike main. Only
+	// retired members (TagSource != "") should stay permanently deleted; a
+	// normal volume present in the cloud recomputes its live status.
+	if found && (rec.Status == model.StatusMigrating || rec.Status == model.StatusManaged) {
 		return rec.Status
 	}
 	if v.AttachedTo == "" {
@@ -548,7 +554,8 @@ func newVolumeRecord(account string, v cloud.Volume, instType string, connected 
 }
 
 func diffVolume(rec model.Volume, v cloud.Volume, instType string, connected bool) store.Fields {
-	if rec.Status == model.StatusManaged || rec.Status == model.StatusDeleted {
+	// Keep managed records untouched and never resurrect retired members.
+	if rec.Status == model.StatusManaged || (rec.Status == model.StatusDeleted && v.Tags[cloud.TagSource] != "") {
 		return nil
 	}
 	desiredInst := ""
@@ -688,9 +695,12 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 			}
 			if found {
 				if diff := diffVolume(rec, ic.vol, ic.instType, ic.connected); diff != nil {
+					// Eq("status", rec.Status) guards against concurrent
+					// transitions while allowing a wrongly deleted non-member
+					// volume (rec.Status == StatusDeleted) to recover.
 					updates = append(updates, store.UpdateOp(account, ic.vol.ID, store.Update{
 						Set: diff,
-						If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
+						If:  []store.Cond{store.Eq("status", rec.Status)},
 					}))
 					if existingByID != nil {
 						existingByID[ic.vol.ID] = applyDiff(rec, diff)
