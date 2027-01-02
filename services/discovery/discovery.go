@@ -214,9 +214,17 @@ func (d *Discovery) discover(ctx context.Context, account string, sc scope) erro
 				continue
 			}
 			if diff := diffVolume(rec, v, instType, connected); diff != nil {
+				// FIX (discovery optimistic concurrency via cloud_rev):
+				// Previously updates only guarded on status, allowing two
+				// concurrent discovery runs to overwrite each other's newer
+				// attached_to/region/size_gib/iops. Guarding on cloud_rev and
+				// incrementing it on each write prevents stale snapshots from
+				// clobbering newer cloud state without conflicting with the
+				// utilization collector's rev bumps.
+				diff["cloud_rev"] = rec.CloudRev + 1
 				ops = append(ops, store.UpdateOp(account, v.ID, store.Update{
 					Set: diff,
-					If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted)},
+					If:  []store.Cond{store.Eq("status", rec.Status), store.NotIn("status", model.StatusManaged, model.StatusDeleted), cloudRevCond(rec.CloudRev)},
 				}))
 				existingByID[v.ID] = applyDiff(rec, diff)
 			}
@@ -392,7 +400,14 @@ func (d *Discovery) fetchRegion(ctx context.Context, account, region, source str
 }
 
 func discoveryFields() []string {
-	return []string{"id", "region", "size_gib", "type", "iops", "throughput", "attached_to", "instance_type", "source_id", "array_id", "members", "status", "updated_at"}
+	return []string{"id", "region", "size_gib", "type", "iops", "throughput", "attached_to", "instance_type", "source_id", "array_id", "members", "status", "updated_at", "cloud_rev"}
+}
+
+func cloudRevCond(rev int64) store.Cond {
+	if rev == 0 {
+		return store.Missing("cloud_rev")
+	}
+	return store.Eq("cloud_rev", rev)
 }
 
 func (d *Discovery) loadAccountVolumes(ctx context.Context, account string) ([]model.Volume, map[string]model.Volume, error) {
@@ -542,7 +557,7 @@ func newVolumeRecord(account string, v cloud.Volume, instType string, connected 
 	rec := model.Volume{
 		Account: account, ID: v.ID, Region: v.Region, SizeGiB: v.SizeGiB, Type: v.Type,
 		IOPS: v.IOPS, Throughput: v.Throughput, AttachedTo: v.AttachedTo, InstanceType: instType,
-		Status: resolveStatus(model.Volume{}, false, v, connected),
+		Status: resolveStatus(model.Volume{}, false, v, connected), CloudRev: 1,
 	}
 	if v.AttachedTo == "" {
 		rec.InstanceType = ""
@@ -620,6 +635,9 @@ func applyDiff(rec model.Volume, diff store.Fields) model.Volume {
 	if v, ok := diff["status"].(model.Status); ok {
 		rec.Status = v
 	}
+	if v, ok := diff["cloud_rev"].(int64); ok {
+		rec.CloudRev = v
+	}
 	return rec
 }
 
@@ -695,12 +713,13 @@ func (d *Discovery) flushOps(ctx context.Context, account string, ops []store.Op
 			}
 			if found {
 				if diff := diffVolume(rec, ic.vol, ic.instType, ic.connected); diff != nil {
-					// Eq("status", rec.Status) guards against concurrent
-					// transitions while allowing a wrongly deleted non-member
-					// volume (rec.Status == StatusDeleted) to recover.
+					// Eq("status", rec.Status) + cloudRevCond guards against
+					// concurrent transitions and stale discovery overwrites
+					// while allowing a wrongly deleted non-member to recover.
+					diff["cloud_rev"] = rec.CloudRev + 1
 					updates = append(updates, store.UpdateOp(account, ic.vol.ID, store.Update{
 						Set: diff,
-						If:  []store.Cond{store.Eq("status", rec.Status)},
+						If:  []store.Cond{store.Eq("status", rec.Status), cloudRevCond(rec.CloudRev)},
 					}))
 					if existingByID != nil {
 						existingByID[ic.vol.ID] = applyDiff(rec, diff)

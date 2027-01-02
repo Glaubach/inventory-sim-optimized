@@ -92,9 +92,11 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		return nil
 	}
 	// Record the members as soon as the agent reports them, once.
+	// CloudRev starts at 1 so discovery's cloudRevCond (Missing for 0, Eq for >=1)
+	// matches both pre-existing docs (missing) and newly inserted stubs (1).
 	for _, id := range rep.Members {
 		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
-			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
+			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID, CloudRev: 1}
 		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
 			return err
 		}

@@ -86,6 +86,10 @@ type Volume struct {
 	CreatedAt time.Time `store:"created_at"`
 	UpdatedAt time.Time `store:"updated_at"`
 	Rev       int64     `store:"rev"`
+	// CloudRev is incremented only by discovery on cloud-attribute writes,
+	// giving discovery optimistic concurrency without conflicting with the
+	// external utilization collector's rev bumps.
+	CloudRev int64 `store:"cloud_rev"`
 }
 
 // Connection is an agent's open connection, keyed by (Account, Instance).
