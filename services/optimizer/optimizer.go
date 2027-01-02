@@ -73,10 +73,20 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 	if !found || !cfg.AutoOptimize {
 		return nil
 	}
+	// FIX (filter by status via (account, status) index + project required fields):
+	// Previously optimizer scanned every volume in the account (including
+	// detached, unmonitored, member, migrating, and deleted) with all fields
+	// (~115 MB returned). Filtering to monitored/managed and projecting only
+	// the 7 fields optimizer uses cuts docs examined and bytes returned sharply.
 	var vols []model.Volume
 	after := ""
 	for {
-		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 1000, After: after})
+		page, next, err := o.volumes.Find(ctx, store.Query{
+			Where:  []store.Cond{store.Eq("account", account), store.In("status", model.StatusMonitored, model.StatusManaged)},
+			Fields: []string{"id", "status", "attached_to", "size_gib", "used_gib", "iops", "throughput"},
+			Limit:  store.MaxFindLimit,
+			After:  after,
+		})
 		if err != nil {
 			return err
 		}
