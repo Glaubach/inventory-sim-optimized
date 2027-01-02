@@ -113,15 +113,43 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 			if v.Status != from || (len(since) > 0 && v.LastUtilizationAt.After(since[0])) {
 				continue
 			}
+			// FIX (prevent disconnect flip from overriding a newer reconnect):
+			// Because conns.Delete and volumes.Update are separate non-transactional
+			// ops, a reconnect (conns.Put + flip) can interleave between Delete and
+			// Update. Checking conns.Get before Update catches reconnects that
+			// arrived before the write; checking conns.Get after Update and
+			// restoring monitored catches reconnects whose flip ran before our
+			// Update landed, guaranteeing connected => monitored.
+			if to == model.StatusUnmonitored {
+				if _, connected, err := c.conns.Get(ctx, account, instance, "id"); err != nil {
+					return err
+				} else if connected {
+					return nil
+				}
+			}
 			// FIX (field-level conditional Update instead of full-document Put):
 			// Previously Put replaced the whole document, wiping concurrent
 			// utilization collector writes (used_gib, last_utilization_at) and
 			// clobbering concurrent status transitions from discovery/dispatcher.
-			if _, err := c.volumes.Update(ctx, account, v.ID, store.Update{
+			res, err := c.volumes.Update(ctx, account, v.ID, store.Update{
 				Set: store.Fields{"status": to},
 				If:  []store.Cond{store.Eq("status", from)},
-			}); err != nil {
+			})
+			if err != nil {
 				return err
+			}
+			if to == model.StatusUnmonitored && res.Modified {
+				if _, connected, err := c.conns.Get(ctx, account, instance, "id"); err != nil {
+					return err
+				} else if connected {
+					if _, err := c.volumes.Update(ctx, account, v.ID, store.Update{
+						Set: store.Fields{"status": model.StatusMonitored},
+						If:  []store.Cond{store.Eq("status", model.StatusUnmonitored)},
+					}); err != nil {
+						return err
+					}
+					return nil
+				}
 			}
 		}
 		if next == "" {
