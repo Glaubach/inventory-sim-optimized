@@ -394,6 +394,7 @@ func discoveryFields() []string {
 }
 
 func (d *Discovery) loadAccountVolumes(ctx context.Context, account string) ([]model.Volume, map[string]model.Volume, error) {
+	loadStart := rt.Now(ctx)
 	entry := d.cache[account]
 	var since time.Time
 	snapshot := map[string]model.Volume{}
@@ -432,10 +433,25 @@ func (d *Discovery) loadAccountVolumes(ctx context.Context, account string) ([]m
 		}
 		after = next
 	}
+	// FIX (rewind cache watermark by pagination duration + margin): Previously
+	// maxUpdatedAt stored the newest UpdatedAt seen across all pages. Under
+	// store.slow, a write to an earlier page during pagination could have an
+	// UpdatedAt older than a later page's UpdatedAt and be missed permanently.
+	// Since maxUpdatedAt <= T_lastPage <= T_firstPage + loadDuration, rewinding
+	// by loadDuration + 5s guarantees every in-flight write during pagination
+	// is re-read on the next run while keeping incremental sync well under 100 MB.
+	watermark := maxUpdatedAt
+	if !watermark.IsZero() {
+		loadDuration := rt.Now(ctx).Sub(loadStart)
+		if loadDuration < 0 {
+			loadDuration = 0
+		}
+		watermark = watermark.Add(-loadDuration - 5*time.Second)
+	}
 	if d.cache == nil {
 		d.cache = map[string]*volumeCache{}
 	}
-	d.cache[account] = &volumeCache{vols: maps.Clone(snapshot), maxUpdatedAt: maxUpdatedAt}
+	d.cache[account] = &volumeCache{vols: maps.Clone(snapshot), maxUpdatedAt: watermark}
 	ids := slices.Sorted(maps.Keys(snapshot))
 	list := make([]model.Volume, len(ids))
 	for i, id := range ids {
