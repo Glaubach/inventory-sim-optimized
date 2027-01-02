@@ -229,20 +229,18 @@ func (d *Dispatcher) releaseLease(ctx context.Context, account, instance, action
 
 // instanceBusy reports whether another volume on the instance is migrating.
 func (d *Dispatcher) instanceBusy(ctx context.Context, account, instance string) (bool, error) {
-	after := ""
-	for {
-		vols, next, err := d.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account), store.Eq("status", model.StatusMigrating)}, Limit: 1000, After: after})
-		if err != nil {
-			return false, err
-		}
-		for _, v := range vols {
-			if v.AttachedTo == instance {
-				return true, nil
-			}
-		}
-		if next == "" {
-			return false, nil
-		}
-		after = next
+	// FIX (filter by (account, attached_to) index with Limit: 1 and projection):
+	// Previously instanceBusy() scanned every migrating volume in the account
+	// (23k+ docs examined, ~9 MB returned). Filtering by attached_to uses the
+	// (account, attached_to) index, examining only the instance's own volumes,
+	// and Limit: 1 + Fields: ["id"] stops at the first match.
+	vols, _, err := d.volumes.Find(ctx, store.Query{
+		Where:  []store.Cond{store.Eq("account", account), store.Eq("attached_to", instance), store.Eq("status", model.StatusMigrating)},
+		Fields: []string{"id"},
+		Limit:  1,
+	})
+	if err != nil {
+		return false, err
 	}
+	return len(vols) > 0, nil
 }

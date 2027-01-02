@@ -68,10 +68,21 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 		if errors.Is(err, store.ErrConditionFailed) {
 			res, uerr := c.conns.Update(ctx, ev.Account, ev.Instance, store.Update{
 				Set: store.Fields{"connection_id": ev.ConnectionID, "connected_at": ev.At},
-				If:  []store.Cond{store.Lt("connected_at", ev.At)},
+				If:  []store.Cond{store.Lte("connected_at", ev.At), store.Ne("connection_id", ev.ConnectionID)},
 			})
 			if uerr != nil {
 				return uerr
+			}
+			if !res.Matched {
+				// Pre-existing connections may have connected_at absent (zero
+				// time), where Lte evaluates to false.
+				res, uerr = c.conns.Update(ctx, ev.Account, ev.Instance, store.Update{
+					Set: store.Fields{"connection_id": ev.ConnectionID, "connected_at": ev.At},
+					If:  []store.Cond{store.Missing("connected_at")},
+				})
+				if uerr != nil {
+					return uerr
+				}
 			}
 			if !res.Matched {
 				return nil // stale or duplicate connect; newer/same connection already stored
