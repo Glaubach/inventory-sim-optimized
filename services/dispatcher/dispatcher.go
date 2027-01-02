@@ -85,50 +85,74 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	if req.Kind == model.KindResize {
 		want = model.StatusManaged
 	}
-	if vol.Status != want {
+	// FIX (handle redelivered action after agentapi.Post ErrTimeout):
+	// Previously, after ErrTimeout left the volume migrating, the redelivered
+	// request failed `vol.Status != want` and was dropped, stranding the volume
+	// in migrating forever if the timed-out command never arrived. On
+	// redelivery with the same action_id: if progress > 0 the agent definitely
+	// received it (drop); if the agent is disconnected/ErrGone, undo migrating
+	// so it isn't stranded; otherwise re-post the command.
+	retrySameAction := vol.Status == model.StatusMigrating && vol.ActionID == req.ActionID
+	if retrySameAction && vol.Progress > 0 {
+		log.Info("action already running on agent; dropping redelivery")
+		return nil
+	}
+	if !retrySameAction && vol.Status != want {
 		log.Info("volume cannot take the action; dropping", "kind", req.Kind, "status", vol.Status)
 		return nil
 	}
 
-	// The agent runs one action per instance at a time.
-	busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
-	if err != nil {
-		return err
-	}
-	if busy {
-		req.Attempt++
-		body, _ := json.Marshal(req)
-		log.Info("instance busy; retrying later", "attempt", req.Attempt)
-		return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
+	if !retrySameAction {
+		// The agent runs one action per instance at a time.
+		busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
+		if err != nil {
+			return err
+		}
+		if busy {
+			req.Attempt++
+			body, _ := json.Marshal(req)
+			log.Info("instance busy; retrying later", "attempt", req.Attempt)
+			return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
+		}
 	}
 	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
 		return err
 	} else if !connected {
+		if retrySameAction {
+			if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+				Set: store.Fields{"status": want, "action_id": vol.ArrayID},
+				If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
+			}); uerr != nil {
+				return uerr
+			}
+		}
 		log.Info("agent not connected; dropping")
 		return nil
 	}
 
-	prevStatus, prevAction := vol.Status, vol.ActionID
-	// FIX (field-level conditional Update instead of full-document Put):
-	// Previously Put replaced the whole document (wiping concurrent utilization
-	// collector fields) and was unguarded (allowing duplicate dispatches on the
-	// same volume). Guarding with Eq("status", want) makes claiming the volume
-	// atomic and leaves unrelated fields untouched.
-	res, err := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
-		Set: store.Fields{
-			"status":    model.StatusMigrating,
-			"progress":  0,
-			"action_id": req.ActionID,
-			"action_at": rt.Now(ctx),
-		},
-		If: []store.Cond{store.Eq("status", want)},
-	})
-	if err != nil {
-		return err
-	}
-	if !res.Matched {
-		log.Info("volume status changed concurrently; dropping")
-		return nil
+	prevStatus, prevAction := want, vol.ArrayID
+	if !retrySameAction {
+		// FIX (field-level conditional Update instead of full-document Put):
+		// Previously Put replaced the whole document (wiping concurrent utilization
+		// collector fields) and was unguarded (allowing duplicate dispatches on the
+		// same volume). Guarding with Eq("status", want) makes claiming the volume
+		// atomic and leaves unrelated fields untouched.
+		res, err := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+			Set: store.Fields{
+				"status":    model.StatusMigrating,
+				"progress":  0,
+				"action_id": req.ActionID,
+				"action_at": rt.Now(ctx),
+			},
+			If: []store.Cond{store.Eq("status", want)},
+		})
+		if err != nil {
+			return err
+		}
+		if !res.Matched {
+			log.Info("volume status changed concurrently; dropping")
+			return nil
+		}
 	}
 
 	body, _ := json.Marshal(model.Command{ActionID: req.ActionID, Kind: req.Kind, VolumeID: req.VolumeID,
@@ -140,9 +164,8 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 	}
 	// FIX (only undo migrating on ErrGone, not ErrTimeout): Per agentapi,
 	// ErrGone guarantees the command was not delivered, whereas ErrTimeout
-	// means it may have been delivered. Undoing on ErrTimeout would revert
-	// status/action_id and cause statuswriter to drop reports if the agent is
-	// actually running the command.
+	// means it may have been delivered. On ErrTimeout we leave migrating set
+	// and return err so redelivery can re-post if needed.
 	if errors.Is(err, agentapi.ErrGone) {
 		if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
 			Set: store.Fields{"status": prevStatus, "action_id": prevAction},
