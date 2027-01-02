@@ -5,6 +5,7 @@ package connections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"inventory/infra/queue"
@@ -57,7 +58,20 @@ func (c *Connections) Run(ctx context.Context) error {
 func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) error {
 	switch ev.Kind {
 	case "connect":
-		if _, err := c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}); err != nil {
+		// FIX (prevent stale out-of-order connect from overwriting a newer
+		// connection): connection-events is unordered, so an unconditional Put
+		// could replace a newer ConnectionID with an older one, causing the
+		// newer connection's guarded disconnect Delete to miss. Insert only if
+		// absent (Missing("rev")) or replace only if connected_at < ev.At.
+		conn := model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}
+		_, err := c.conns.Put(ctx, conn, store.Missing("rev"))
+		if errors.Is(err, store.ErrConditionFailed) {
+			_, err = c.conns.Put(ctx, conn, store.Lt("connected_at", ev.At))
+			if errors.Is(err, store.ErrConditionFailed) {
+				return nil // stale or duplicate connect; newer/same connection already stored
+			}
+		}
+		if err != nil {
 			return err
 		}
 		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
