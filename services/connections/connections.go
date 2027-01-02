@@ -134,13 +134,27 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 					return nil
 				}
 			}
-			// FIX (field-level conditional Update instead of full-document Put):
-			// Previously Put replaced the whole document, wiping concurrent
-			// utilization collector writes (used_gib, last_utilization_at) and
-			// clobbering concurrent status transitions from discovery/dispatcher.
+			// FIX (field-level conditional Update with attached_to & atomic
+			// last_utilization_at guard): Previously Put replaced the whole
+			// document, and Update only checked status—allowing a volume that
+			// detached/moved to another instance or received a utilization
+			// report between Find and Update to be wrongly flipped. Checking
+			// Eq("attached_to", instance) and OlderThan/Missing("last_utilization_at")
+			// enforces both invariants atomically on the store's clock.
+			conds := []store.Cond{
+				store.Eq("status", from),
+				store.Eq("attached_to", instance),
+			}
+			if len(since) > 0 {
+				if v.LastUtilizationAt.IsZero() {
+					conds = append(conds, store.Missing("last_utilization_at"))
+				} else {
+					conds = append(conds, store.OlderThan("last_utilization_at", 2*time.Minute))
+				}
+			}
 			res, err := c.volumes.Update(ctx, account, v.ID, store.Update{
 				Set: store.Fields{"status": to},
-				If:  []store.Cond{store.Eq("status", from)},
+				If:  conds,
 			})
 			if err != nil {
 				return err
@@ -151,7 +165,7 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 				} else if connected {
 					if _, err := c.volumes.Update(ctx, account, v.ID, store.Update{
 						Set: store.Fields{"status": model.StatusMonitored},
-						If:  []store.Cond{store.Eq("status", model.StatusUnmonitored)},
+						If:  []store.Cond{store.Eq("status", model.StatusUnmonitored), store.Eq("attached_to", instance)},
 					}); err != nil {
 						return err
 					}
