@@ -766,12 +766,19 @@ func (d *Discovery) sweep(ctx context.Context, account string, scanned []string,
 			continue // a managed volume's cloud volume is gone by design
 		}
 		sweptIDs = append(sweptIDs, rec.ID)
+		// FIX (guard sweep with cloud_rev and OlderThan("updated_at", 2m)):
+		// In addition to OlderThan("created_at", 2m) and clean-region tracking,
+		// guarding on cloudRevCond(rec.CloudRev) and OlderThan("updated_at", 2m)
+		// prevents a stale sweep from deleting a volume recently updated or seen
+		// by another discovery run, without bumping updated_at on unchanged docs.
 		ops = append(ops, store.UpdateOp(account, rec.ID, store.Update{
-			Set: store.Fields{"status": model.StatusDeleted},
+			Set: store.Fields{"status": model.StatusDeleted, "cloud_rev": rec.CloudRev + 1},
 			If: []store.Cond{
 				store.Eq("status", rec.Status),
 				store.NotIn("status", model.StatusDeleted, model.StatusMigrating, model.StatusManaged),
+				cloudRevCond(rec.CloudRev),
 				store.OlderThan("created_at", 2*time.Minute),
+				store.OlderThan("updated_at", 2*time.Minute),
 			},
 		}))
 	}
