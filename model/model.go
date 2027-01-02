@@ -90,12 +90,13 @@ type Volume struct {
 
 // Connection is an agent's open connection, keyed by (Account, Instance).
 type Connection struct {
-	Account      string    `store:"account"`
-	Instance     string    `store:"id"`
-	ConnectionID string    `store:"connection_id"`
-	ConnectedAt  time.Time `store:"connected_at"`
-	UpdatedAt    time.Time `store:"updated_at"`
-	Rev          int64     `store:"rev"`
+	Account       string    `store:"account"`
+	Instance      string    `store:"id"`
+	ConnectionID  string    `store:"connection_id"`
+	ConnectedAt   time.Time `store:"connected_at"`
+	LeaseActionID string    `store:"lease_action_id"` // atomic per-instance action lease held by dispatcher
+	UpdatedAt     time.Time `store:"updated_at"`
+	Rev           int64     `store:"rev"`
 }
 
 // AccountConfig is an account's settings, keyed by (Account, Account).

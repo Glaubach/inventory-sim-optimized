@@ -102,36 +102,61 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		return nil
 	}
 
+	prevStatus, prevAction := want, vol.ArrayID
 	if !retrySameAction {
-		// The agent runs one action per instance at a time.
-		busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
+		// FIX (atomic distributed per-instance lease on connections):
+		// Previously two dispatcher replicas could both pass instanceBusy()
+		// concurrently and dispatch two actions to the same agent. Atomically
+		// setting lease_action_id on the instance's Connection record (only
+		// when missing or empty) enforces mutual exclusion across replicas.
+		leaseRes, err := d.connections.Update(ctx, req.Account, vol.AttachedTo, store.Update{
+			Set: store.Fields{"lease_action_id": req.ActionID},
+			If:  []store.Cond{store.Missing("lease_action_id")},
+		})
 		if err != nil {
 			return err
 		}
+		if !leaseRes.Matched {
+			// Also allow acquiring if an empty string was stored.
+			leaseRes, err = d.connections.Update(ctx, req.Account, vol.AttachedTo, store.Update{
+				Set: store.Fields{"lease_action_id": req.ActionID},
+				If:  []store.Cond{store.Eq("lease_action_id", "")},
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if !leaseRes.Matched {
+			conn, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo, "id", "lease_action_id")
+			if err != nil {
+				return err
+			}
+			if !connected {
+				log.Info("agent not connected; dropping")
+				return nil
+			}
+			if conn.LeaseActionID != req.ActionID {
+				req.Attempt++
+				body, _ := json.Marshal(req)
+				log.Info("instance lease held by another action; retrying later", "holder", conn.LeaseActionID, "attempt", req.Attempt)
+				return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
+			}
+		}
+
+		// Secondary safety check in case an instance reconnected while migrating.
+		busy, err := d.instanceBusy(ctx, req.Account, vol.AttachedTo)
+		if err != nil {
+			d.releaseLease(ctx, req.Account, vol.AttachedTo, req.ActionID)
+			return err
+		}
 		if busy {
+			d.releaseLease(ctx, req.Account, vol.AttachedTo, req.ActionID)
 			req.Attempt++
 			body, _ := json.Marshal(req)
 			log.Info("instance busy; retrying later", "attempt", req.Attempt)
 			return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
 		}
-	}
-	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
-		return err
-	} else if !connected {
-		if retrySameAction {
-			if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
-				Set: store.Fields{"status": want, "action_id": vol.ArrayID},
-				If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
-			}); uerr != nil {
-				return uerr
-			}
-		}
-		log.Info("agent not connected; dropping")
-		return nil
-	}
 
-	prevStatus, prevAction := want, vol.ArrayID
-	if !retrySameAction {
 		// FIX (field-level conditional Update instead of full-document Put):
 		// Previously Put replaced the whole document (wiping concurrent utilization
 		// collector fields) and was unguarded (allowing duplicate dispatches on the
@@ -147,10 +172,25 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 			If: []store.Cond{store.Eq("status", want)},
 		})
 		if err != nil {
+			d.releaseLease(ctx, req.Account, vol.AttachedTo, req.ActionID)
 			return err
 		}
 		if !res.Matched {
+			d.releaseLease(ctx, req.Account, vol.AttachedTo, req.ActionID)
 			log.Info("volume status changed concurrently; dropping")
+			return nil
+		}
+	} else {
+		if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo, "id"); err != nil {
+			return err
+		} else if !connected {
+			if _, uerr := d.volumes.Update(ctx, req.Account, req.VolumeID, store.Update{
+				Set: store.Fields{"status": want, "action_id": vol.ArrayID},
+				If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
+			}); uerr != nil {
+				return uerr
+			}
+			log.Info("agent not connected; dropping")
 			return nil
 		}
 	}
@@ -173,10 +213,18 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		}); uerr != nil {
 			return uerr
 		}
+		d.releaseLease(ctx, req.Account, vol.AttachedTo, req.ActionID)
 		log.Info("agent gone; dropping")
 		return nil
 	}
 	return err
+}
+
+func (d *Dispatcher) releaseLease(ctx context.Context, account, instance, actionID string) {
+	_, _ = d.connections.Update(ctx, account, instance, store.Update{
+		Unset: []string{"lease_action_id"},
+		If:    []store.Cond{store.Eq("lease_action_id", actionID)},
+	})
 }
 
 // instanceBusy reports whether another volume on the instance is migrating.

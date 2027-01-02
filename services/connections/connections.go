@@ -59,17 +59,24 @@ func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) erro
 	switch ev.Kind {
 	case "connect":
 		// FIX (prevent stale out-of-order connect from overwriting a newer
-		// connection): connection-events is unordered, so an unconditional Put
-		// could replace a newer ConnectionID with an older one, causing the
-		// newer connection's guarded disconnect Delete to miss. Insert only if
-		// absent (Missing("rev")) or replace only if connected_at < ev.At.
+		// connection, and preserve any active LeaseActionID across reconnects):
+		// connection-events is unordered, so insert only if absent
+		// (Missing("rev")) or update only connection fields when
+		// connected_at < ev.At so an active per-instance lease is not wiped.
 		conn := model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}
 		_, err := c.conns.Put(ctx, conn, store.Missing("rev"))
 		if errors.Is(err, store.ErrConditionFailed) {
-			_, err = c.conns.Put(ctx, conn, store.Lt("connected_at", ev.At))
-			if errors.Is(err, store.ErrConditionFailed) {
+			res, uerr := c.conns.Update(ctx, ev.Account, ev.Instance, store.Update{
+				Set: store.Fields{"connection_id": ev.ConnectionID, "connected_at": ev.At},
+				If:  []store.Cond{store.Lt("connected_at", ev.At)},
+			})
+			if uerr != nil {
+				return uerr
+			}
+			if !res.Matched {
 				return nil // stale or duplicate connect; newer/same connection already stored
 			}
+			err = nil
 		}
 		if err != nil {
 			return err

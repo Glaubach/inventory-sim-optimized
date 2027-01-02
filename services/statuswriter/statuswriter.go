@@ -21,12 +21,16 @@ import (
 
 // StatusWriter is one replica.
 type StatusWriter struct {
-	volumes *store.Collection[model.Volume]
+	volumes     *store.Collection[model.Volume]
+	connections *store.Collection[model.Connection]
 }
 
 // New returns a replica.
 func New() rt.Runner {
-	return &StatusWriter{volumes: store.Open[model.Volume](model.Volumes)}
+	return &StatusWriter{
+		volumes:     store.Open[model.Volume](model.Volumes),
+		connections: store.Open[model.Connection](model.Connections),
+	}
 }
 
 // Run takes agent reports until the simulation ends.
@@ -76,6 +80,7 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	// StatusMigrating. Now redelivered ReportSucceeded for vol.ArrayID finishes
 	// idempotent retire() + DiscoveryRefresh.
 	if rep.State == model.ReportSucceeded && vol.Status == model.StatusManaged && vol.ArrayID == rep.ActionID {
+		w.releaseLease(ctx, rep.Account, vol.AttachedTo, rep.ActionID)
 		if err := w.retire(ctx, vol); err != nil {
 			return err
 		}
@@ -139,7 +144,13 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	if err != nil {
 		return err
 	}
-	if !res.Matched || rep.State != model.ReportSucceeded {
+	if !res.Matched {
+		return nil
+	}
+	if rep.State != model.ReportRunning {
+		w.releaseLease(ctx, rep.Account, vol.AttachedTo, rep.ActionID)
+	}
+	if rep.State != model.ReportSucceeded {
 		return nil
 	}
 	if err := w.retire(ctx, vol); err != nil {
@@ -147,6 +158,16 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 	}
 	body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
 	return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
+}
+
+func (w *StatusWriter) releaseLease(ctx context.Context, account, instance, actionID string) {
+	if instance == "" {
+		return
+	}
+	_, _ = w.connections.Update(ctx, account, instance, store.Update{
+		Unset: []string{"lease_action_id"},
+		If:    []store.Cond{store.Eq("lease_action_id", actionID)},
+	})
 }
 
 // retire marks deleted the members of the arrays vol's new array replaced.
