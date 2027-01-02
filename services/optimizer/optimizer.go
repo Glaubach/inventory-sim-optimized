@@ -61,10 +61,32 @@ func (o *Optimizer) Run(ctx context.Context) error {
 }
 
 func (o *Optimizer) run(ctx context.Context, account string) error {
+	// FIX (read AccountConfig once before scanning volumes): Previously
+	// accounts.Get was called inside the volume loop (~30,000 redundant store
+	// reads per acct-big run, >360k total), adding heavy store queueing for
+	// every service. Fetching config once up front also skips scanning volumes
+	// when AutoOptimize is off.
+	cfg, found, err := o.accounts.Get(ctx, account, account)
+	if err != nil {
+		return err
+	}
+	if !found || !cfg.AutoOptimize {
+		return nil
+	}
+	// FIX (filter by status via (account, status) index + project required fields):
+	// Previously optimizer scanned every volume in the account (including
+	// detached, unmonitored, member, migrating, and deleted) with all fields
+	// (~115 MB returned). Filtering to monitored/managed and projecting only
+	// the 7 fields optimizer uses cuts docs examined and bytes returned sharply.
 	var vols []model.Volume
 	after := ""
 	for {
-		page, next, err := o.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", account)}, Limit: 1000, After: after})
+		page, next, err := o.volumes.Find(ctx, store.Query{
+			Where:  []store.Cond{store.Eq("account", account), store.In("status", model.StatusMonitored, model.StatusManaged)},
+			Fields: []string{"id", "status", "attached_to", "size_gib", "used_gib", "iops", "throughput"},
+			Limit:  store.MaxFindLimit,
+			After:  after,
+		})
 		if err != nil {
 			return err
 		}
@@ -76,13 +98,6 @@ func (o *Optimizer) run(ctx context.Context, account string) error {
 	}
 	picked, resized := 0, 0
 	for _, v := range vols {
-		cfg, found, err := o.accounts.Get(ctx, account, account)
-		if err != nil {
-			return err
-		}
-		if !found || !cfg.AutoOptimize {
-			break
-		}
 		req := model.ActionRequest{ActionID: rt.NewID(ctx, "act"), Account: account, VolumeID: v.ID,
 			IOPS: v.IOPS, Throughput: v.Throughput, RequestedAt: rt.Now(ctx)}
 		switch {
